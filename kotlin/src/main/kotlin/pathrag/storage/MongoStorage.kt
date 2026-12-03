@@ -11,10 +11,13 @@ import pathrag.base.BaseGraphStorage
 import pathrag.base.BaseKVStorage
 import pathrag.base.BaseVectorStorage
 import pathrag.utils.EmbeddingFunc
+import pathrag.utils.WeightedGraphEdge
 import pathrag.utils.computeMdHashId
 import pathrag.utils.computePagerankLocal
 import pathrag.utils.cosineSimilarity
+import pathrag.utils.embedNode2Vec
 import pathrag.utils.log
+import pathrag.utils.vectorSimilarityThreshold
 
 /**
  * MongoDB-backed key-value storage that persists documents per namespace.
@@ -222,7 +225,7 @@ class MongoVectorStorage(
         query: String,
         topK: Int,
     ): List<Map<String, Any?>> {
-        if (query.isBlank()) return emptyList()
+        if (query.isBlank() || topK <= 0) return emptyList()
         val embeddings =
             try {
                 embeddingFunc(listOf(query))
@@ -231,6 +234,7 @@ class MongoVectorStorage(
                 return emptyList()
             }
         val queryEmbedding = embeddings.firstOrNull() ?: return emptyList()
+        val threshold = vectorSimilarityThreshold(globalConfig)
         val docs = collection.find().toList()
         return docs
             .mapNotNull { doc ->
@@ -239,6 +243,7 @@ class MongoVectorStorage(
                 val content = doc.getString("content") ?: ""
                 val meta = doc.filterKeys { metaFields.contains(it) }
                 val score = cosineSimilarity(queryEmbedding, embedding)
+                if (!score.isFinite() || score < threshold) return@mapNotNull null
                 mapOf("content" to content, "score" to score) + meta
             }.sortedByDescending { (it["score"] as? Double) ?: 0.0 }
             .take(topK)
@@ -394,20 +399,13 @@ class MongoGraphStorage(
      * Compute the number of edges connected to a node.
      *
      * @param nodeId Identifier of the node whose incident edges are counted.
-     * @return The number of documents where `src` or `tgt` equals the given `nodeId`.
+     * @return The sum of incoming and outgoing edges, counting a self-loop twice.
      */
     override suspend fun nodeDegree(nodeId: String): Int =
-        edgeCollection.countDocuments(Filters.or(Filters.eq("src", nodeId), Filters.eq("tgt", nodeId))).toInt()
-
-    /**
-     * Computes an integer indicator of whether an edge exists between two nodes.
-     *
-     * @return `1` if an edge exists from `srcId` to `tgtId`, `0` otherwise.
-     */
-    override suspend fun edgeDegree(
-        srcId: String,
-        tgtId: String,
-    ): Int = if (hasEdge(srcId, tgtId)) 1 else 0
+        (
+            edgeCollection.countDocuments(Filters.eq("src", nodeId)) +
+                edgeCollection.countDocuments(Filters.eq("tgt", nodeId))
+        ).toInt()
 
     /**
      * Retrieve a node document by its identifier.
@@ -454,6 +452,9 @@ class MongoGraphStorage(
             .find(Filters.or(Filters.eq("src", sourceNodeId), Filters.eq("tgt", sourceNodeId)))
             .map { doc -> doc.getString("src") to doc.getString("tgt") }
             .toList()
+
+    override suspend fun getNodeOutEdges(nodeId: String): List<Pair<String, String>> =
+        edgeCollection.find(Filters.eq("src", nodeId)).map { nodeId to it.getString("tgt") }.toList()
 
     /**
      * Upserts a node document into the node collection for the given node id.
@@ -534,7 +535,7 @@ class MongoGraphStorage(
     /**
      * Generate embeddings for all nodes using the given algorithm.
      *
-     * Currently supports "node2vec" (case-insensitive); other values fall back to the same metadata-based embedding path.
+     * Supports directed, weighted node2vec walks and metadata embeddings.
      *
      * @param algorithm The embedding algorithm name to use.
      * @return A pair where the first element is a flattened `DoubleArray` containing embedding vectors and the second
@@ -543,12 +544,12 @@ class MongoGraphStorage(
     override suspend fun embedNodes(algorithm: String): Pair<DoubleArray, List<String>> {
         val labels = nodes()
         if (labels.isEmpty()) return DoubleArray(0) to emptyList()
-        return when (algorithm.lowercase()) {
-            "node2vec" -> runMetadataEmbedding(labels)
-
-            // placeholder; no random-walk embedding
-            else -> runMetadataEmbedding(labels)
-        }
+        if (!algorithm.equals("node2vec", ignoreCase = true)) return runMetadataEmbedding(labels)
+        val weightedEdges = edgeCollection.find()
+            .projection(org.bson.Document("src", 1).append("tgt", 1).append("weight", 1))
+            .map { doc -> WeightedGraphEdge(doc.getString("src"), doc.getString("tgt"), (doc["weight"] as? Number)?.toDouble() ?: 1.0) }
+            .toList()
+        return embedNode2Vec(labels, weightedEdges, globalConfig)
     }
 
     /**

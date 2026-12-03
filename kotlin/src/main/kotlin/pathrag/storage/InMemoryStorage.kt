@@ -1,35 +1,50 @@
 package pathrag.storage
 
 import io.github.oshai.kotlinlogging.KotlinLogging
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
 import pathrag.base.BaseGraphStorage
 import pathrag.base.BaseKVStorage
 import pathrag.base.BaseVectorStorage
 import pathrag.utils.EmbeddingFunc
+import pathrag.utils.WeightedGraphEdge
 import pathrag.utils.computeMdHashId
 import pathrag.utils.computePagerankLocal
 import pathrag.utils.cosineSimilarity
-import java.util.concurrent.ConcurrentHashMap
-import kotlin.math.abs
+import pathrag.utils.embedNode2Vec
+import pathrag.utils.vectorSimilarityThreshold
 
 /**
- * Simple in-memory key-value storage used as the default KV backend.
+ * JSON key-value storage used as the default KV backend.
  */
 class JsonKVStorage<T : Any>(
     override val namespace: String,
     override val globalConfig: Map<String, Any?>,
     private val embeddingFunc: EmbeddingFunc?,
 ) : BaseKVStorage<T>(namespace, globalConfig) {
-    private val mutex = Mutex()
-    private val data = ConcurrentHashMap<String, T>()
+    private val snapshot = FileSnapshot<Map<String, T>>(
+        globalConfig,
+        "kv-$namespace.json",
+        emptyMap(),
+        encode = { storageJson(it).toString() },
+        decode = { text ->
+            Json.parseToJsonElement(text).jsonObject.mapValues { (_, value) ->
+                // Persisted KV records are JSON-compatible values, as in the Python storage.
+                @Suppress("UNCHECKED_CAST")
+                (requireNotNull(storageValue(value)) as T)
+            }
+        },
+    )
+    private val data get() = snapshot.value
 
     /**
      * Lists all stored keys.
      *
      * @return A list of all keys currently stored.
      */
-    override suspend fun allKeys(): List<String> = data.keys().toList()
+    override suspend fun allKeys(): List<String> = data.keys.toList()
 
     /**
      * Retrieve the value associated with the given id.
@@ -48,7 +63,10 @@ class JsonKVStorage<T : Any>(
     override suspend fun getByIds(
         ids: List<String>,
         fields: Set<String>?,
-    ): List<T?> = ids.map { data[it] }
+    ): List<T?> {
+        val records = data
+        return ids.map { records[it] }
+    }
 
     /**
      * Determine which identifiers from the provided list are not present in storage.
@@ -67,31 +85,49 @@ class JsonKVStorage<T : Any>(
      * @param data Map of keys to values to insert or update.
      */
     override suspend fun upsert(data: Map<String, T>) {
-        mutex.withLock {
-            this.data.putAll(data)
-        }
+        if (data.isNotEmpty()) snapshot.update { it + data }
     }
 
     /**
      * Clears all entries from the storage.
      */
     override suspend fun drop() {
-        mutex.withLock { data.clear() }
+        snapshot.update { emptyMap() }
     }
 }
 
 /**
- * Lightweight in-memory vector store with cosine similarity search.
+ * File-backed vector store with in-memory cosine similarity search.
  */
 class NanoVectorDBStorage(
     override val namespace: String,
     override val globalConfig: Map<String, Any?>,
     private val embeddingFunc: EmbeddingFunc,
-    private val metaFields: Set<String> = setOf("entity_name", "full_doc_id", "source_id"),
+    private val metaFields: Set<String> = setOf("entity_name", "full_doc_id", "source_id", "src_id", "tgt_id"),
 ) : BaseVectorStorage(namespace, globalConfig) {
     private val logger = KotlinLogging.logger("PathRAG-NanoVectorDBStorage")
-    private val mutex = Mutex()
-    private val entries = ConcurrentHashMap<String, StoredVector>()
+    @Serializable
+    private data class VectorRecord(val embedding: DoubleArray, val content: String, val meta: JsonObject)
+
+    private val snapshot = FileSnapshot<Map<String, StoredVector>>(
+        globalConfig,
+        "vector-$namespace.json",
+        emptyMap(),
+        encode = { entries ->
+            Json.encodeToString(entries.mapValues { (_, entry) ->
+                VectorRecord(entry.embedding, entry.content, storageJson(entry.meta).jsonObject)
+            })
+        },
+        decode = { text ->
+            Json.decodeFromString<Map<String, VectorRecord>>(text).mapValues { (_, record) ->
+                require(record.embedding.size == embeddingFunc.embeddingDim) {
+                    "Vector dimension ${record.embedding.size} does not match configured dimension ${embeddingFunc.embeddingDim}"
+                }
+                StoredVector(record.embedding, record.content, record.meta.mapValues { storageValue(it.value) })
+            }
+        },
+    )
+    private val entries get() = snapshot.value
 
     /**
      * Stored vector entry with optional metadata.
@@ -127,7 +163,7 @@ class NanoVectorDBStorage(
         query: String,
         topK: Int,
     ): List<Map<String, Any?>> {
-        if (entries.isEmpty()) return emptyList()
+        if (entries.isEmpty() || topK <= 0) return emptyList()
         if (query.isBlank()) return emptyList()
         val queryEmbeddings =
             try {
@@ -138,9 +174,11 @@ class NanoVectorDBStorage(
             }
         if (queryEmbeddings.isEmpty()) return emptyList()
         val queryEmbedding = queryEmbeddings.first()
+        val threshold = vectorSimilarityThreshold(globalConfig)
         return entries.values
-            .map { stored ->
+            .mapNotNull { stored ->
                 val similarity = cosineSimilarity(queryEmbedding, stored.embedding)
+                if (similarity < threshold || !similarity.isFinite()) return@mapNotNull null
                 mapOf("content" to stored.content, "score" to similarity) + stored.meta
             }.sortedByDescending { it["score"] as Double }
             .take(topK)
@@ -170,15 +208,12 @@ class NanoVectorDBStorage(
                 logger.error(e) { "Embedding generation failed during upsert in namespace '$namespace'." }
                 throw e
             }
-        mutex.withLock {
-            embeddings.forEachIndexed { index, vector ->
-                val (entry, content) = validPairs[index]
-                val key = entry.key
-                val value = entry.value
-                val meta = value.filterKeys { metaFields.contains(it) }
-                entries[key] = StoredVector(vector, content, meta)
-            }
+        check(embeddings.size == validPairs.size) { "Embedding count does not match vector count in '$namespace'" }
+        val updated = validPairs.zip(embeddings).associate { (item, vector) ->
+            val (entry, content) = item
+            entry.key to StoredVector(vector, content, entry.value.filterKeys { it in metaFields })
         }
+        snapshot.update { it + updated }
     }
 
     /**
@@ -188,9 +223,7 @@ class NanoVectorDBStorage(
      */
     override suspend fun deleteEntity(entityName: String) {
         val entityId = computeMdHashId(entityName, prefix = "ent-")
-        mutex.withLock {
-            entries.remove(entityId)
-        }
+        snapshot.update { it - entityId }
     }
 
     /**
@@ -202,14 +235,10 @@ class NanoVectorDBStorage(
      * @param entityName The entity identifier to match against relation metadata (`src_id` or `tgt_id`).
      */
     override suspend fun deleteRelation(entityName: String) {
-        // Remove any relation vectors involving this entity (matches src_id or tgt_id in metadata)
-        mutex.withLock {
-            val toRemove =
-                entries.keys.filter { key ->
-                    val stored = entries[key]
-                    stored?.meta?.get("src_id") == entityName || stored?.meta?.get("tgt_id") == entityName
-                }
-            toRemove.forEach { entries.remove(it) }
+        snapshot.update { entries ->
+            entries.filterValues { stored ->
+                stored.meta["src_id"] != entityName && stored.meta["tgt_id"] != entityName
+            }
         }
     }
 
@@ -224,31 +253,61 @@ class NanoVectorDBStorage(
         tgtId: String,
     ) {
         val relId = computeMdHashId(srcId + tgtId, prefix = "rel-")
-        mutex.withLock {
-            entries.remove(relId)
-        }
+        snapshot.update { it - relId }
     }
 
     /**
      * Remove all stored vectors and associated metadata from this namespace.
      */
     override suspend fun drop() {
-        mutex.withLock { entries.clear() }
+        snapshot.update { emptyMap() }
     }
 }
 
 /**
- * In-memory graph storage that mirrors NetworkX behavior for small graphs.
+ * File-backed graph storage that mirrors NetworkX behavior for small graphs.
  */
 class NetworkXStorage(
     override val namespace: String,
     override val globalConfig: Map<String, Any?>,
     private val embeddingFunc: EmbeddingFunc?,
 ) : BaseGraphStorage(namespace, globalConfig) {
-    private val mutex = Mutex()
-    private val nodes = ConcurrentHashMap<String, MutableMap<String, Any?>>()
-    private val edges = ConcurrentHashMap<Pair<String, String>, MutableMap<String, Any?>>()
-    private var cachedPagerank: Map<String, Double>? = null
+    private data class GraphState(
+        val nodes: Map<String, Map<String, Any?>> = emptyMap(),
+        val edges: Map<Pair<String, String>, Map<String, Any?>> = emptyMap(),
+    ) {
+        val pagerank by lazy { computePagerankLocal(nodes.keys.toList(), edges.keys.toList()) }
+    }
+
+    @Serializable
+    private data class GraphRecord(val nodes: Map<String, JsonObject>, val edges: List<EdgeRecord>)
+
+    @Serializable
+    private data class EdgeRecord(val source: String, val target: String, val properties: JsonObject)
+
+    private val snapshot = FileSnapshot(
+        globalConfig,
+        "graph-$namespace.json",
+        GraphState(),
+        encode = { state ->
+            val nodes = state.nodes.mapValues { storageJson(it.value).jsonObject }
+            val edges = state.edges.map { (endpoints, properties) ->
+                EdgeRecord(endpoints.first, endpoints.second, storageJson(properties).jsonObject)
+            }
+            Json.encodeToString(GraphRecord(nodes, edges))
+        },
+        decode = { text ->
+            val record = Json.decodeFromString<GraphRecord>(text)
+            GraphState(
+                record.nodes.mapValues { (_, props) -> props.mapValues { storageValue(it.value) } },
+                record.edges.associate { edge ->
+                    (edge.source to edge.target) to edge.properties.mapValues { storageValue(it.value) }
+                },
+            )
+        },
+    )
+    private val nodes get() = snapshot.value.nodes
+    private val edges get() = snapshot.value.edges
 
     /**
      * Determine whether a node with the given identifier exists in the graph.
@@ -275,17 +334,7 @@ class NetworkXStorage(
      *
      * @return The count of edges where the node is either the source or the target.
      */
-    override suspend fun nodeDegree(nodeId: String): Int = edges.keys.count { it.first == nodeId || it.second == nodeId }
-
-    /**
-     * Determine whether a specific directed edge exists.
-     *
-     * @return `1` if the edge exists, `0` otherwise.
-     */
-    override suspend fun edgeDegree(
-        srcId: String,
-        tgtId: String,
-    ): Int = if (edges.containsKey(srcId to tgtId)) 1 else 0
+    override suspend fun nodeDegree(nodeId: String): Int = edges.keys.count { it.first == nodeId } + edges.keys.count { it.second == nodeId }
 
     /**
      * Retrieve a copy of the properties for the node with the given id.
@@ -316,6 +365,9 @@ class NetworkXStorage(
     override suspend fun getNodeEdges(sourceNodeId: String): List<Pair<String, String>> =
         edges.keys.filter { it.first == sourceNodeId || it.second == sourceNodeId }
 
+    override suspend fun getNodeOutEdges(nodeId: String): List<Pair<String, String>> =
+        edges.keys.filter { it.first == nodeId }
+
     /**
      * Upserts a node's properties into the graph and invalidates the cached PageRank.
      *
@@ -329,11 +381,8 @@ class NetworkXStorage(
         nodeId: String,
         nodeData: Map<String, Any?>,
     ) {
-        mutex.withLock {
-            cachedPagerank = null
-            val existing = nodes[nodeId] ?: mutableMapOf()
-            existing.putAll(nodeData)
-            nodes[nodeId] = existing
+        snapshot.update { state ->
+            state.copy(nodes = state.nodes + (nodeId to (state.nodes[nodeId].orEmpty() + nodeData)))
         }
     }
 
@@ -352,11 +401,9 @@ class NetworkXStorage(
         targetNodeId: String,
         edgeData: Map<String, Any?>,
     ) {
-        mutex.withLock {
-            cachedPagerank = null
-            val existing = edges[sourceNodeId to targetNodeId] ?: mutableMapOf()
-            existing.putAll(edgeData)
-            edges[sourceNodeId to targetNodeId] = existing
+        val key = sourceNodeId to targetNodeId
+        snapshot.update { state ->
+            state.copy(edges = state.edges + (key to (state.edges[key].orEmpty() + edgeData)))
         }
     }
 
@@ -366,10 +413,11 @@ class NetworkXStorage(
      * @param nodeId Identifier of the node to remove.
      */
     override suspend fun deleteNode(nodeId: String) {
-        mutex.withLock {
-            nodes.remove(nodeId)
-            edges.keys.filter { it.first == nodeId || it.second == nodeId }.forEach { edges.remove(it) }
-            cachedPagerank = null
+        snapshot.update { state ->
+            state.copy(
+                nodes = state.nodes - nodeId,
+                edges = state.edges.filterKeys { (source, target) -> source != nodeId && target != nodeId },
+            )
         }
     }
 
@@ -383,10 +431,7 @@ class NetworkXStorage(
         sourceNodeId: String,
         targetNodeId: String,
     ) {
-        mutex.withLock {
-            edges.remove(sourceNodeId to targetNodeId)
-            cachedPagerank = null
-        }
+        snapshot.update { state -> state.copy(edges = state.edges - (sourceNodeId to targetNodeId)) }
     }
 
     /**
@@ -394,7 +439,7 @@ class NetworkXStorage(
      *
      * @return A list of node identifiers.
      */
-    override suspend fun nodes(): List<String> = nodes.keys().toList()
+    override suspend fun nodes(): List<String> = nodes.keys.toList()
 
     /**
      * Return all stored edges as a list of (sourceNodeId, targetNodeId) pairs.
@@ -410,13 +455,7 @@ class NetworkXStorage(
      *
      * @return The PageRank score for the given node identifier, or `0.0` if the node is not present.
      */
-    override suspend fun getPagerank(nodeId: String): Double {
-        val ranks =
-            cachedPagerank ?: mutex.withLock {
-                cachedPagerank ?: computePagerank().also { cachedPagerank = it }
-            }
-        return ranks[nodeId] ?: 0.0
-    }
+    override suspend fun getPagerank(nodeId: String): Double = snapshot.value.pagerank[nodeId] ?: 0.0
 
     /**
      * Produce embeddings for all nodes using the specified algorithm.
@@ -429,12 +468,15 @@ class NetworkXStorage(
      *         and the second element is the list of node IDs in the same order as the embeddings.
      */
     override suspend fun embedNodes(algorithm: String): Pair<DoubleArray, List<String>> {
-        val labels = nodes.keys().toList()
-        if (labels.isEmpty()) return DoubleArray(0) to emptyList()
-        return when (algorithm.lowercase()) {
-            "node2vec" -> runNode2Vec(labels)
-            else -> runMetadataEmbedding(labels)
+        if (algorithm.equals("node2vec", ignoreCase = true)) {
+            val state = snapshot.value
+            val weightedEdges = state.edges.map { (endpoints, properties) ->
+                WeightedGraphEdge(endpoints.first, endpoints.second, (properties["weight"] as? Number)?.toDouble() ?: 1.0)
+            }
+            return embedNode2Vec(state.nodes.keys.toList(), weightedEdges, globalConfig)
         }
+        val labels = nodes()
+        return if (labels.isEmpty()) DoubleArray(0) to emptyList() else runMetadataEmbedding(labels)
     }
 
     private suspend fun runMetadataEmbedding(labels: List<String>): Pair<DoubleArray, List<String>> {
@@ -450,7 +492,7 @@ class NetworkXStorage(
             val flat = vectors.flatMap { it.asIterable() }.toDoubleArray()
             flat to labels
         } else {
-            val ranks = computePagerank()
+            val ranks = snapshot.value.pagerank
             val degs = labels.map { nodeDegree(it).toDouble() }
             val vecs =
                 labels.mapIndexed { idx, id ->
@@ -461,38 +503,7 @@ class NetworkXStorage(
         }
     }
 
-    private suspend fun runNode2Vec(labels: List<String>): Pair<DoubleArray, List<String>> {
-        val dim = globalConfig["node2vec_dim"] as? Int ?: 64
-        if (labels.isEmpty()) return DoubleArray(0) to emptyList()
-        val ranks = computePagerank()
-        val degs = labels.map { nodeDegree(it).toDouble() }
-        val vectors =
-            labels.mapIndexed { idx, id ->
-                DoubleArray(dim) { i ->
-                    val r = ranks[id] ?: 0.0
-                    val d = degs[idx]
-                    if (i % 2 == 0) r else d
-                }
-            }
-        val flat = vectors.flatMap { it.asIterable() }.toDoubleArray()
-        return flat to labels
-    }
-
-    private fun computePagerank(
-        damping: Double = 0.85,
-        maxIter: Int = 100,
-        tol: Double = 1e-6,
-    ): Map<String, Double> {
-        val nodeList = nodes.keys().toList()
-        val edgeList = edges.keys.toList()
-        return computePagerankLocal(nodeList, edgeList, damping, maxIter, tol)
-    }
-
     override suspend fun drop() {
-        mutex.withLock {
-            nodes.clear()
-            edges.clear()
-            cachedPagerank = null
-        }
+        snapshot.update { GraphState() }
     }
 }

@@ -2,6 +2,8 @@ package pathrag
 
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import pathrag.base.AddonParams
 import pathrag.base.BaseGraphStorage
 import pathrag.base.BaseKVStorage
@@ -14,8 +16,9 @@ import pathrag.llm.defaultEmbeddingFunc
 import pathrag.llm.ollamaComplete
 import pathrag.llm.openAiComplete
 import pathrag.operate.chunkingByTokenSize
-import pathrag.operate.extractEntities
+import pathrag.operate.extractAndIndexEntities
 import pathrag.operate.kgQuery
+import pathrag.operate.normalizeGraphId
 import pathrag.storage.JsonKVStorage
 import pathrag.storage.MongoGraphStorage
 import pathrag.storage.MongoKVStorage
@@ -29,24 +32,21 @@ import pathrag.utils.ResponseCache
 import pathrag.utils.computeMdHashId
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
+import java.util.UUID
 
 /**
  * Core Kotlin implementation of PathRAG that handles ingestion and query flows.
  */
 class PathRAG(
-    private val workingDir: String = "./PathRAG_cache_" + LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd-HH-mm-ss")),
+    private val workingDir: String =
+        "./PathRAG_cache_" + LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd-HH-mm-ss")) + "_" + UUID.randomUUID(),
     private val kvStorage: String = "JsonKVStorage",
     private val vectorStorage: String = "NanoVectorDBStorage",
     private val graphStorage: String = "NetworkXStorage",
     private val chunkTokenSize: Int = 1200,
     private val chunkOverlapTokenSize: Int = 100,
     private val language: String = System.getenv("LANGUAGE") ?: "English",
-    private val keywordExamples: String =
-        (System.getenv("KEYWORDS_EXAMPLES") ?: "")
-            .ifBlank {
-                pathrag.prompt.Prompts.KEYWORDS_EXTRACTION_EXAMPLES
-                    .joinToString("\n")
-            },
+    private val keywordExamples: String = System.getenv("KEYWORDS_EXAMPLES").orEmpty(),
     private val similarityCheckPrompt: String = System.getenv("SIMILARITY_CHECK_PROMPT") ?: pathrag.prompt.Prompts.SIMILARITY_CHECK,
     private val embeddingCacheConfig: Map<String, Any?> =
         mapOf(
@@ -148,9 +148,11 @@ class PathRAG(
         )
 
     private val llmResponseCache =
-        run {
+        if (globalConfig()["enable_llm_cache"] != false) {
             clearResponseCacheFile()
             ResponseCache(globalConfig())
+        } else {
+            null
         }
 
     private data class CustomKgEntity(
@@ -243,7 +245,8 @@ class PathRAG(
 
     private val fullDocs: BaseKVStorage<Map<String, Any>> = createKvStorage("full_docs")
     private val textChunks: BaseKVStorage<Map<String, Any>> = createKvStorage("text_chunks")
-    private var chunkEntityRelationGraph: BaseGraphStorage = createGraphStorage("chunk_entity_relation")
+    private val documentInsertMutex = Mutex()
+    private val chunkEntityRelationGraph: BaseGraphStorage = createGraphStorage("chunk_entity_relation")
     private val entitiesVdb: BaseVectorStorage = createVectorStorage("entities_vdb")
     private val relationshipsVdb: BaseVectorStorage = createVectorStorage("relationships_vdb")
     private val chunksVdb: BaseVectorStorage = createVectorStorage("chunks_vdb")
@@ -282,7 +285,7 @@ class PathRAG(
      * @throws IllegalStateException If embedding generation or any storage upsert fails during insertion.
      */
     @Suppress("TooGenericExceptionCaught")
-    suspend fun ainsert(stringOrStrings: Any) {
+    suspend fun ainsert(stringOrStrings: Any) = documentInsertMutex.withLock {
         val inputs =
             when (stringOrStrings) {
                 is String -> listOf(stringOrStrings)
@@ -291,13 +294,18 @@ class PathRAG(
             }
         if (inputs.isEmpty()) {
             logger.warn { "No documents provided for insertion." }
-            return
+            return@withLock
         }
-        val newDocs =
+        val candidateDocs =
             inputs.associate { text ->
                 val id = computeMdHashId(text.trim(), prefix = "doc-")
                 id to mapOf("content" to text.trim())
             }
+        val newDocIds = fullDocs.filterKeys(candidateDocs.keys.toList())
+        val newDocs = candidateDocs.filterKeys { it in newDocIds }
+        if (newDocs.isEmpty()) return@withLock
+
+        val config = globalConfig()
         val chunkMap = mutableMapOf<String, Map<String, Any>>()
         newDocs.forEach { (docKey, doc) ->
             val content = doc["content"] as String
@@ -306,6 +314,7 @@ class PathRAG(
                     content,
                     overlapTokenSize = chunkOverlapTokenSize,
                     maxTokenSize = chunkTokenSize,
+                    tiktokenModel = config["tiktoken_model_name"]?.toString() ?: "gpt-4o-mini",
                 )
             chunks.forEach { chunk ->
                 val content = (chunk["content"] as? String)?.trim().orEmpty()
@@ -313,22 +322,16 @@ class PathRAG(
                 chunkMap[id] = chunk + mapOf("content" to content, "full_doc_id" to docKey)
             }
         }
-        try {
-            chunksVdb.upsert(chunkMap)
-            chunkEntityRelationGraph =
-                extractEntities(
-                    chunkMap,
-                    chunkEntityRelationGraph,
-                    entitiesVdb,
-                    relationshipsVdb,
-                    globalConfig(),
-                )
-            fullDocs.upsert(newDocs)
-            textChunks.upsert(chunkMap)
-        } catch (e: IllegalStateException) {
-            logger.error(e) { "Failed to insert documents; embedding or storage update error occurred." }
-            throw e
+        val newChunkIds = textChunks.filterKeys(chunkMap.keys.toList())
+        val newChunks = chunkMap.filterKeys { it in newChunkIds }
+        if (newChunks.isEmpty()) return@withLock
+
+        chunksVdb.upsert(newChunks)
+        if (!extractAndIndexEntities(newChunks, chunkEntityRelationGraph, entitiesVdb, relationshipsVdb, config)) {
+            return@withLock
         }
+        textChunks.upsert(newChunks)
+        fullDocs.upsert(newDocs)
     }
 
     /**
@@ -364,52 +367,69 @@ class PathRAG(
      * @param customKg Payload containing lists of chunks, entity inputs, and relationship inputs to upsert.
      * @throws IllegalStateException if chunk upsertion fails due to an embedding or storage error.
      */
-    suspend fun ainsertCustomKg(customKg: CustomKgPayload) {
+    suspend fun ainsertCustomKg(customKg: CustomKgPayload) = documentInsertMutex.withLock {
         val chunks = customKg.chunks
         val entities = customKg.entities.mapNotNull { it.toCustomEntity() }
         val relationships = customKg.relationships.mapNotNull { it.toCustomRelationship() }
 
+        val chunkIdsBySource = mutableMapOf<String, String>()
         val chunkData =
             chunks.associate { chunk ->
                 val content = chunk.content.trim()
                 val id = computeMdHashId(content, prefix = "chunk-")
+                chunk.sourceId?.takeIf { it.isNotBlank() }?.let { chunkIdsBySource[it] = id }
                 id to mapOf("content" to content, "source_id" to chunk.sourceId.orEmpty())
             }
         if (chunkData.isNotEmpty()) {
-            try {
-                chunksVdb.upsert(chunkData)
-                textChunks.upsert(chunkData)
-            } catch (e: IllegalStateException) {
-                logger.error(e) { "Failed to insert custom KG chunks; embedding or storage update error occurred." }
-                throw e
+            chunksVdb.upsert(chunkData)
+            textChunks.upsert(chunkData)
+        }
+
+        suspend fun resolveSource(source: String): String =
+            chunkIdsBySource[source]
+                ?: source.takeIf { it.isNotBlank() && textChunks.getById(it) != null }
+                ?: "UNKNOWN"
+
+        val entityVectors = mutableMapOf<String, Map<String, Any?>>()
+        for (entity in entities) {
+            val name = entity.entityName
+            val description = entity.description.ifBlank { "No description provided" }
+            val sourceId = resolveSource(entity.sourceId)
+            val nodeData = mapOf(
+                "entity_type" to entity.entityType.ifBlank { "UNKNOWN" },
+                "description" to description,
+                "source_id" to sourceId,
+            )
+            chunkEntityRelationGraph.upsertNode(name, nodeData)
+            entityVectors[computeMdHashId(name, prefix = "ent-")] =
+                mapOf("content" to (name + description), "entity_name" to name, "source_id" to sourceId)
+        }
+
+        val relationshipVectors = mutableMapOf<String, Map<String, Any?>>()
+        for (rel in relationships) {
+            val src = rel.srcId
+            val tgt = rel.tgtId
+            val sourceId = resolveSource(rel.sourceId)
+            for (endpoint in listOf(src, tgt).distinct()) {
+                if (!chunkEntityRelationGraph.hasNode(endpoint)) {
+                    chunkEntityRelationGraph.upsertNode(
+                        endpoint,
+                        mapOf("source_id" to sourceId, "description" to "UNKNOWN", "entity_type" to "UNKNOWN"),
+                    )
+                }
             }
+            val data = mapOf(
+                "weight" to rel.weight,
+                "description" to rel.description,
+                "keywords" to rel.keywords,
+                "source_id" to sourceId,
+            )
+            chunkEntityRelationGraph.upsertEdge(src, tgt, data)
+            relationshipVectors[computeMdHashId(src + tgt, prefix = "rel-")] =
+                data + mapOf("src_id" to src, "tgt_id" to tgt, "content" to (rel.keywords + src + tgt + rel.description))
         }
-
-        entities.forEach { entity ->
-            val name = entity.entityName.trim('"').uppercase()
-            val nodeData =
-                mapOf(
-                    "entity_type" to entity.entityType.ifBlank { "UNKNOWN" },
-                    "description" to entity.description.ifBlank { "No description provided" },
-                    "source_id" to entity.sourceId.ifBlank { "UNKNOWN" },
-                )
-            runCatching { chunkEntityRelationGraph.upsertNode(name, nodeData) }
-                .onFailure { ex -> logger.error(ex) { "Failed to upsert node $name" } }
-        }
-
-        relationships.forEach { rel ->
-            val src = rel.srcId.trim('"').uppercase()
-            val tgt = rel.tgtId.trim('"').uppercase()
-            val data =
-                mapOf(
-                    "weight" to rel.weight,
-                    "description" to rel.description,
-                    "keywords" to rel.keywords,
-                    "source_id" to rel.sourceId.ifBlank { "UNKNOWN" },
-                )
-            runCatching { chunkEntityRelationGraph.upsertEdge(src, tgt, data) }
-                .onFailure { ex -> logger.error(ex) { "Failed to upsert edge $src -> $tgt" } }
-        }
+        if (entityVectors.isNotEmpty()) entitiesVdb.upsert(entityVectors)
+        if (relationshipVectors.isNotEmpty()) relationshipsVdb.upsert(relationshipVectors)
     }
 
     /**
@@ -421,7 +441,7 @@ class PathRAG(
      * @return `CustomKgEntity` built from this input, or `null` if the trimmed `entityName` is blank.
      */
     private fun CustomKgEntityInput.toCustomEntity(): CustomKgEntity? {
-        val name = entityName.trim().takeIf { it.isNotBlank() } ?: return null
+        val name = normalizeGraphId(entityName).takeIf { it.isNotBlank() } ?: return null
         return CustomKgEntity(name, entityType, description, sourceId)
     }
 
@@ -433,8 +453,8 @@ class PathRAG(
      * @return A `CustomKgRelationship` built from this input if valid, `null` if either source or target ID is missing or blank.
      */
     private fun CustomKgRelationshipInput.toCustomRelationship(): CustomKgRelationship? {
-        val src = srcId.trim().takeIf { it.isNotBlank() } ?: return null
-        val tgt = tgtId.trim().takeIf { it.isNotBlank() } ?: return null
+        val src = normalizeGraphId(srcId).takeIf { it.isNotBlank() } ?: return null
+        val tgt = normalizeGraphId(tgtId).takeIf { it.isNotBlank() } ?: return null
         return CustomKgRelationship(src, tgt, description, keywords, weight, sourceId)
     }
 
@@ -573,7 +593,7 @@ class PathRAG(
      * @param entityName The entity identifier to delete (quotes will be trimmed; comparison is case-insensitive).
      */
     suspend fun adeleteByEntity(entityName: String) {
-        val key = entityName.trim('"').uppercase()
+        val key = normalizeGraphId(entityName)
         entitiesVdb.deleteEntity(key)
         relationshipsVdb.deleteRelation(key)
         chunkEntityRelationGraph.deleteNode(key)
@@ -608,8 +628,8 @@ class PathRAG(
         srcId: String,
         tgtId: String,
     ) {
-        val srcKey = srcId.trim('"').uppercase()
-        val tgtKey = tgtId.trim('"').uppercase()
+        val srcKey = normalizeGraphId(srcId)
+        val tgtKey = normalizeGraphId(tgtId)
         relationshipsVdb.deleteRelationBetween(srcKey, tgtKey)
         chunkEntityRelationGraph.deleteEdge(srcKey, tgtKey)
         logger.info { "Edge '$srcKey' -> '$tgtKey' deleted." }
@@ -725,7 +745,7 @@ class PathRAG(
         entityType: String = "UNKNOWN",
         sourceId: String? = null,
     ) {
-        val key = entityName.trim('"').uppercase()
+        val key = normalizeGraphId(entityName)
         val nodeData =
             mapOf(
                 "entity_type" to entityType,
@@ -788,8 +808,8 @@ class PathRAG(
         weight: Double = 1.0,
         sourceId: String? = null,
     ) {
-        val srcKey = srcId.trim('"').uppercase()
-        val tgtKey = tgtId.trim('"').uppercase()
+        val srcKey = normalizeGraphId(srcId)
+        val tgtKey = normalizeGraphId(tgtId)
         val data =
             mapOf(
                 "weight" to weight,

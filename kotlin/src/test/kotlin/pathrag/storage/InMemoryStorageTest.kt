@@ -3,8 +3,11 @@ package pathrag.storage
 import kotlinx.coroutines.runBlocking
 import pathrag.utils.EmbeddingFunc
 import pathrag.utils.computeMdHashId
+import kotlin.io.path.createTempDirectory
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
@@ -21,6 +24,32 @@ private fun stubEmbeddingFunc(dim: Int = 3): EmbeddingFunc =
     )
 
 class InMemoryStorageTest {
+    @Test
+    fun jsonStoragePreservesUpdatesAcrossInstancesAndRejectsMalformedFiles() =
+        runBlocking {
+            val dir = createTempDirectory("pathrag-storage").toFile()
+            try {
+                val config = mapOf("working_dir" to dir.path)
+                val first = JsonKVStorage<Map<String, Any>>("documents", config, null)
+                val second = JsonKVStorage<Map<String, Any>>("documents", config, null)
+                first.upsert(mapOf("a" to mapOf("content" to "日本語", "tokens" to 3)))
+                second.upsert(mapOf("b" to mapOf("content" to "other")))
+                val reopened = JsonKVStorage<Map<String, Any>>("documents", config, null)
+                assertEquals(setOf("a", "b"), reopened.allKeys().toSet())
+                assertEquals(mapOf("content" to "日本語", "tokens" to 3), reopened.getById("a"))
+
+                val file = dir.resolve("pathrag-kotlin/kv-documents.json")
+                file.writeText("broken")
+                assertFailsWith<IllegalStateException> {
+                    reopened.upsert(mapOf("c" to mapOf("content" to "third")))
+                }
+                assertEquals(setOf("a", "b"), reopened.allKeys().toSet())
+                assertEquals("broken", file.readText())
+            } finally {
+                dir.deleteRecursively()
+            }
+        }
+
     @Test
     fun jsonKvStorage_persistsAndListsKeys() =
         runBlocking {
@@ -68,6 +97,40 @@ class InMemoryStorageTest {
         }
 
     @Test
+    fun node2vecTrainsFromWeightedGraphAndKeepsNodeOrder() =
+        runBlocking {
+            val graph = NetworkXStorage(
+                "node2vec",
+                mapOf(
+                    "node2vec_dim" to 2,
+                    "node2vec_params" to mapOf(
+                        "dimensions" to 8,
+                        "num_walks" to 4,
+                        "walk_length" to 12,
+                        "random_seed" to 3,
+                        "interpolate_walk_lengths_by_node_degree" to false,
+                    ),
+                ),
+                embeddingFunc = null,
+            )
+            assertTrue(graph.embedNodes("node2vec").first.isEmpty())
+            for (node in listOf("C", "isolated", "B", "A")) graph.upsertNode(node, emptyMap())
+            graph.upsertEdge("A", "B", mapOf("weight" to 1.0))
+            graph.upsertEdge("A", "C", mapOf("weight" to 2.0))
+            graph.upsertEdge("B", "A", mapOf("weight" to 1.0))
+            val (vectors, labels) = graph.embedNodes("node2vec")
+            assertEquals(listOf("A", "B", "C"), labels)
+            assertEquals(24, vectors.size)
+            assertTrue(vectors.all { it.isFinite() })
+            assertContentEquals(vectors, graph.embedNodes("NODE2VEC").first)
+
+            graph.upsertEdge("A", "C", mapOf("weight" to 0.0))
+            val (updated, updatedLabels) = graph.embedNodes("node2vec")
+            assertEquals(labels, updatedLabels)
+            assertFalse(vectors.contentEquals(updated))
+        }
+
+    @Test
     fun networkXStorage_handlesGraphOperationsAndPagerank() =
         runBlocking {
             val graph = NetworkXStorage("g", emptyMap(), stubEmbeddingFunc(dim = 2))
@@ -78,7 +141,7 @@ class InMemoryStorageTest {
             assertTrue(graph.hasNode("A"))
             assertTrue(graph.hasEdge("A", "B"))
             assertEquals(1, graph.nodeDegree("A"))
-            assertEquals(1, graph.edgeDegree("A", "B"))
+            assertEquals(2, graph.edgeDegree("A", "B"))
             assertNotNull(graph.getNode("A"))
             assertEquals(listOf("A", "B").toSet(), graph.nodes().toSet())
 

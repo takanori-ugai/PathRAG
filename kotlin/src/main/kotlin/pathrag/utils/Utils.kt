@@ -167,6 +167,9 @@ fun cosineSimilarity(
     return if (denom == 0.0) 0.0 else dot / denom
 }
 
+internal fun vectorSimilarityThreshold(config: Map<String, Any?>): Double =
+    (config["cosine_better_than_threshold"] as? Number)?.toDouble() ?: 0.2
+
 /**
  * Cached payload for persisted responses.
  *
@@ -192,6 +195,7 @@ private data class PersistEntry(
     val shape: List<Int>? = null,
     val min: Double? = null,
     val max: Double? = null,
+    val similarityScope: String? = null,
 )
 
 /**
@@ -213,6 +217,7 @@ class ResponseCache(
         val content: String,
         val prompt: String,
         val embedding: DoubleArray?,
+        val similarityScope: String? = null,
     )
 
     private val store = ConcurrentHashMap<String, MutableMap<String, Entry>>()
@@ -243,6 +248,7 @@ class ResponseCache(
         argsHash: String,
         content: String,
         prompt: String,
+        similarityScope: String? = null,
     ) {
         val embedCfg =
             globalConfig["embedding_cache_config"]?.takeIf { it is Map<*, *> }?.let {
@@ -258,7 +264,7 @@ class ResponseCache(
             } else {
                 null
             }
-        store.computeIfAbsent(mode) { ConcurrentHashMap() }[argsHash] = Entry(content, prompt, embedding)
+        store.computeIfAbsent(mode) { ConcurrentHashMap() }[argsHash] = Entry(content, prompt, embedding, similarityScope)
         persist()
     }
 
@@ -283,6 +289,7 @@ class ResponseCache(
         prompt: String,
         mode: String,
         allowSimilar: Boolean = true,
+        similarityScope: String? = null,
     ): String? {
         val modeCache = store[mode]
         if (modeCache != null) {
@@ -290,7 +297,7 @@ class ResponseCache(
             if (direct != null) return direct.content
         }
 
-        if (!allowSimilar) return null
+        if (!allowSimilar || modeCache.isNullOrEmpty()) return null
 
         val embedCfg =
             globalConfig["embedding_cache_config"]?.takeIf { it is Map<*, *> }?.let {
@@ -320,7 +327,8 @@ class ResponseCache(
 
         var best: Entry? = null
         var bestSim = -1.0
-        modeCache?.values?.forEach { entry ->
+        modeCache.values.forEach { entry ->
+            if (entry.similarityScope != similarityScope) return@forEach
             val cachedEmb = entry.embedding ?: return@forEach
             val sim = cosineSimilarity(currentEmbedding, cachedEmb)
             if (!sim.isNaN() && sim > bestSim) {
@@ -328,8 +336,9 @@ class ResponseCache(
                 best = entry
             }
         }
-        if (best != null && bestSim >= similarityThreshold) {
-            if (useLlmCheck && llmFunc != null) {
+        if (best != null && bestSim > similarityThreshold) {
+            if (useLlmCheck) {
+                if (llmFunc == null) return null
                 val promptTemplate =
                     (globalConfig["similarity_check_prompt"] as? String)
                         ?: Prompts.SIMILARITY_CHECK
@@ -348,12 +357,15 @@ class ResponseCache(
                             .replace("{cached_prompt}", best.prompt)
                     }
                 val llmScore =
-                    runCatching { llmFunc(promptCheck, null, emptyList(), false, false, 32, null).trim() }
-                        .getOrNull()
-                        ?.toDoubleOrNull()
-                if (llmScore != null && llmScore < similarityThreshold) {
-                    return null
-                }
+                    try {
+                        llmFunc(promptCheck, null, emptyList(), false, false, 32, null).trim().toDoubleOrNull()
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        internalLogger.warn(e) { "Could not verify similar cached response" }
+                        null
+                    }
+                if (llmScore == null || !llmScore.isFinite() || llmScore !in similarityThreshold..1.0) return null
             }
             return best.content
         }
@@ -373,6 +385,7 @@ class ResponseCache(
                         shape = q?.fourth,
                         min = q?.second,
                         max = q?.third,
+                        similarityScope = entry.similarityScope,
                     )
                 }
             }
@@ -407,7 +420,7 @@ class ResponseCache(
                             null
                         }
                     store.computeIfAbsent(mode) { ConcurrentHashMap() }[hash] =
-                        Entry(entry.content, entry.prompt, embedding)
+                        Entry(entry.content, entry.prompt, embedding, entry.similarityScope)
                 }
             }
         }.onFailure { internalLogger.warn(it) { "Failed to load cache from $path" } }

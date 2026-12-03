@@ -310,16 +310,12 @@ abstract class BaseGraphStorage(
     open suspend fun nodeDegree(nodeId: String): Int = 0
 
     /**
-     * Get the degree (number of connections) of the edge between two nodes.
-     *
-     * @param srcId Identifier of the source node.
-     * @param tgtId Identifier of the target node.
-     * @return The degree of the edge between the given source and target node.
+     * Return the sum of the degrees of the two endpoint nodes.
      */
     open suspend fun edgeDegree(
         srcId: String,
         tgtId: String,
-    ): Int = 0
+    ): Int = nodeDegree(srcId) + nodeDegree(tgtId)
 
     /**
      * Retrieve the PageRank score for the given node.

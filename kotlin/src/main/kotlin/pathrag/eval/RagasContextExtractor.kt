@@ -50,10 +50,10 @@ object RagasContextExtractor {
     private fun extractCsvBlocks(context: String): List<String> {
         val regex =
             Regex(
-                "```csv\\s*([\\s\\S]*?)\\s*```",
+                """^(`{3,})csv[ \t]*\r?\n([\s\S]*?)^\1[ \t]*\r?$""",
                 RegexOption.MULTILINE,
             )
-        return regex.findAll(context).mapNotNull { it.groupValues.getOrNull(1)?.trim() }.toList()
+        return regex.findAll(context).mapNotNull { it.groupValues.getOrNull(2)?.trim() }.toList()
     }
 
     private fun parseCsv(csv: String): List<List<String>> =

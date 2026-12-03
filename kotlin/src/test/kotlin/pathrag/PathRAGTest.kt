@@ -12,7 +12,7 @@ import kotlinx.coroutines.runBlocking
 import org.neo4j.driver.GraphDatabase
 import pathrag.base.QueryParam
 import pathrag.utils.computeMdHashId
-import java.io.File
+import kotlin.io.path.createTempDirectory
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -20,22 +20,56 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class PathRAGTest {
+    private val testDirectory = createTempDirectory("pathrag-test").toFile()
+
     @AfterTest
     fun cleanup() {
         unmockkAll()
-        File(".")
-            .listFiles { file -> file.isDirectory && file.name.startsWith("PathRAG_cache_") }
-            ?.forEach { dir ->
-                if (!dir.deleteRecursively()) {
-                    System.err.println("Warning: failed to delete ${dir.absolutePath}")
-                }
-            }
+        testDirectory.deleteRecursively()
     }
+
+    @Test
+    fun defaultStoresRestoreDocumentsAndGraphOnReopen() =
+        runBlocking {
+            val extraction: suspend (String, String?, List<Map<String, String>>, Boolean, Boolean, Int?, Any?) -> String =
+                { _, _, _, _, _, _, _ ->
+                    """{"entities":[{"entity_name":"A","description":"First"},{"entity_name":"B","description":"Second"}],
+                        "relationships":[{"src_id":"A","tgt_id":"B","description":"Stored relation","keywords":"link","weight":2}]}"""
+                }
+            fun openRag(
+                model: suspend (String, String?, List<Map<String, String>>, Boolean, Boolean, Int?, Any?) -> String,
+            ) = PathRAG(
+                workingDir = testDirectory.path,
+                highLevelKeywords = listOf("link"),
+                lowLevelKeywords = listOf("A"),
+                extraConfig = pathrag.base.ExtraConfig(
+                    additional = mapOf("llm_model_func" to model, "entity_extract_max_gleaning" to 0),
+                ),
+            )
+
+            val document = "Persist this source text."
+            openRag(extraction).use { it.ainsert(document) }
+            val noExtraction: suspend (String, String?, List<Map<String, String>>, Boolean, Boolean, Int?, Any?) -> String =
+                { _, _, _, _, _, _, _ -> error("Stored documents should not be extracted again") }
+            openRag(noExtraction).use { reopened ->
+                reopened.ainsert(document)
+                assertEquals(2.0, reopened.graph().getEdge("A", "B")?.get("weight"))
+                val context = reopened.aquery("What is stored?", QueryParam(onlyNeedContext = true))
+                assertTrue(context.contains(document))
+                assertTrue(context.contains("Stored relation"))
+                reopened.aclear()
+            }
+            openRag(noExtraction).use { reopened ->
+                assertTrue(reopened.graph().nodes().isEmpty())
+                val context = reopened.aquery("What is stored?", QueryParam(onlyNeedContext = true))
+                assertFalse(context.contains(document))
+            }
+        }
 
     @Test
     fun upsertAndDeleteEntityAndEdge() =
         runBlocking {
-            PathRAG(chunkTokenSize = 32, chunkOverlapTokenSize = 8).use { rag ->
+            PathRAG(workingDir = testDirectory.path, chunkTokenSize = 32, chunkOverlapTokenSize = 8).use { rag ->
                 rag.aupsertEntity("Alpha", "desc", "TYPE", "src")
                 rag.aupsertEntity("Beta", "desc", "TYPE", "src")
                 rag.aupsertEdge("Alpha", "Beta", description = "link", keywords = "k")
@@ -55,7 +89,7 @@ class PathRAGTest {
     @Test
     fun cleanupGraphRemovesDanglingEdges() =
         runBlocking {
-            PathRAG(chunkTokenSize = 32, chunkOverlapTokenSize = 8).use { rag ->
+            PathRAG(workingDir = testDirectory.path, chunkTokenSize = 32, chunkOverlapTokenSize = 8).use { rag ->
                 // Add an edge without nodes to simulate a dangling relation.
                 rag.aupsertEdge("ghost1", "ghost2", description = "dangling")
                 val result = rag.acleanupGraph()
@@ -66,7 +100,13 @@ class PathRAGTest {
     @Test
     fun insertCustomKgPopulatesGraph() =
         runBlocking {
-            PathRAG(chunkTokenSize = 32, chunkOverlapTokenSize = 8).use { rag ->
+            PathRAG(
+                workingDir = testDirectory.path,
+                chunkTokenSize = 32,
+                chunkOverlapTokenSize = 8,
+                highLevelKeywords = listOf("k"),
+                lowLevelKeywords = listOf("nodea"),
+            ).use { rag ->
                 val payload =
                     PathRAG.CustomKgPayload(
                         chunks = listOf(PathRAG.CustomKgChunk(content = "Entity text", sourceId = "s1")),
@@ -95,6 +135,12 @@ class PathRAGTest {
                 val graph = rag.graph()
                 assertTrue(graph.hasNode("NODEA"))
                 assertTrue(graph.hasEdge("NODEA", "NODEB"))
+                assertEquals(graph.getNode("NODEA")?.get("source_id"), graph.getEdge("NODEA", "NODEB")?.get("source_id"))
+                assertTrue(graph.getNode("NODEA")?.get("source_id").toString().startsWith("chunk-"))
+                assertTrue(graph.hasNode("NODEB"))
+                val context = rag.aquery("What does the graph say?", QueryParam(onlyNeedContext = true))
+                assertTrue(context.contains("NODEA,NODEB,related,k"))
+                assertTrue(context.contains("Entity text"))
                 rag.dropGraph()
             }
         }
@@ -114,9 +160,15 @@ class PathRAGTest {
                     any(),
                     any(),
                 )
-            } returns "LLM-ANSWER"
+            } answers { call ->
+                if (call.invocation.args[4] == true) {
+                    """{"high_level_keywords":["link"],"low_level_keywords":["alpha"]}"""
+                } else {
+                    "LLM-ANSWER"
+                }
+            }
 
-            PathRAG(chunkTokenSize = 16, chunkOverlapTokenSize = 4).use { rag ->
+            PathRAG(workingDir = testDirectory.path, chunkTokenSize = 16, chunkOverlapTokenSize = 4).use { rag ->
                 rag.aupsertEntity("Alpha", "desc", "TYPE", "src")
                 rag.aupsertEntity("Beta", "desc", "TYPE", "src")
                 rag.aupsertEdge("Alpha", "Beta", description = "link", keywords = "k")
@@ -150,7 +202,7 @@ class PathRAGTest {
             val chunkContent = "Alpha and Beta share a context chunk."
             val chunkId = computeMdHashId(chunkContent.trim(), prefix = "chunk-")
 
-            PathRAG(chunkTokenSize = 16, chunkOverlapTokenSize = 4).use { rag ->
+            PathRAG(workingDir = testDirectory.path, chunkTokenSize = 16, chunkOverlapTokenSize = 4).use { rag ->
                 rag.insertCustomKg(
                     PathRAG.CustomKgPayload(
                         chunks = listOf(PathRAG.CustomKgChunk(content = chunkContent, sourceId = chunkId)),
@@ -213,7 +265,7 @@ class PathRAGTest {
             } answers { chatModel.chat(it.invocation.args[1] as String) }
             coEvery { pathrag.llm.openAiEmbedding(any()) } returns listOf(DoubleArray(1536) { 0.01 })
 
-            PathRAG(chunkTokenSize = 16, chunkOverlapTokenSize = 4).use { rag ->
+            PathRAG(workingDir = testDirectory.path, chunkTokenSize = 16, chunkOverlapTokenSize = 4).use { rag ->
                 val chunkContent = "Alpha and Beta share history."
                 val chunkId = computeMdHashId(chunkContent.trim(), prefix = "chunk-")
                 rag.aupsertEntity("Alpha", "alpha description", "THING", chunkId)
@@ -238,7 +290,7 @@ class PathRAGTest {
                 assertTrue(context.contains("local-information"), "Context was: $context")
                 assertTrue(context.contains("ALPHA"), "Context was: $context")
                 assertTrue(context.contains("BETA"), "Context was: $context")
-                assertTrue(context.contains("Alpha Beta link"), "Context was: $context")
+                assertTrue(context.contains("through edge(k)"), "Context was: $context")
                 assertTrue(context.contains(chunkContent), "Context was: $context")
 
                 coVerify(atLeast = 1) {
@@ -312,6 +364,7 @@ class PathRAGTest {
             }
 
             PathRAG(
+                workingDir = testDirectory.path,
                 kvStorage = "Neo4jKVStorage",
                 vectorStorage = "Neo4jVectorStorage",
                 graphStorage = "Neo4jStorage",
@@ -393,7 +446,7 @@ class PathRAGTest {
                 inputs.map { DoubleArray(1536) { 0.02 } }
             }
 
-            PathRAG(chunkTokenSize = 32, chunkOverlapTokenSize = 8).use { rag ->
+            PathRAG(workingDir = testDirectory.path, chunkTokenSize = 32, chunkOverlapTokenSize = 8).use { rag ->
                 rag.insert(listOf("Alpha and Beta are here.", "Another Alpha mention."))
                 rag.insert("Solo insertion for Beta.")
 
@@ -401,6 +454,10 @@ class PathRAGTest {
                 assertTrue(graph.hasNode("ALPHA"), "Graph nodes: ${graph.nodes()}")
                 assertTrue(graph.hasNode("BETA"), "Graph nodes: ${graph.nodes()}")
                 assertTrue(graph.hasEdge("ALPHA", "BETA"), "Graph edges: ${graph.edges()}")
+
+                val originalEdge = graph.getEdge("ALPHA", "BETA")
+                rag.insert("Solo insertion for Beta.")
+                assertEquals(originalEdge, graph.getEdge("ALPHA", "BETA"))
 
                 val context =
                     rag.query(
@@ -481,6 +538,7 @@ class PathRAGTest {
             }
 
             PathRAG(
+                workingDir = testDirectory.path,
                 kvStorage = "Neo4jKVStorage",
                 vectorStorage = "Neo4jVectorStorage",
                 graphStorage = "Neo4jStorage",
@@ -562,9 +620,10 @@ class PathRAGTest {
             }
 
             val inMemory =
-                PathRAG(chunkTokenSize = 16, chunkOverlapTokenSize = 4)
+                PathRAG(workingDir = testDirectory.path, chunkTokenSize = 16, chunkOverlapTokenSize = 4)
             val neo =
                 PathRAG(
+                    workingDir = testDirectory.resolve("neo4j").path,
                     kvStorage = "Neo4jKVStorage",
                     vectorStorage = "Neo4jVectorStorage",
                     graphStorage = "Neo4jStorage",
@@ -584,7 +643,7 @@ class PathRAGTest {
                     val memResult = mem.query("Tell me about Alpha", param)
                     val neoResult = neoRag.query("Tell me about Alpha", param)
                     assertEquals(memResult, neoResult)
-                    assertEquals("ANSWER", memResult)
+                    assertEquals(pathrag.prompt.Prompts.FAIL_RESPONSE, memResult)
                 }
             }
         }

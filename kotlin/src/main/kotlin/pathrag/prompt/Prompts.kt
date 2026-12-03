@@ -170,11 +170,11 @@ Use {{language}} as output language.
 1. Identify all entities. For each entity, extract:
    - entity_name: Name of the entity, use same language as input text. If English, capitalize the name.
    - entity_type: One of the following types: [{{entity_types}}]
-   - description: Comprehensive description of the entity's attributes and activities (<= 200 chars)
-2. Identify all pairs of related entities. For each relationship, extract:
+   - description: Comprehensive description of the entity's attributes and activities
+2. Identify all pairs of entities that are clearly related. For each relationship, extract:
    - src_id: source entity name (as identified in step 1)
    - tgt_id: target entity name (as identified in step 1)
-   - description: why the source and target are related (<= 200 chars)
+   - description: why the source and target are related
    - keywords: high-level keywords summarizing the relationship
    - weight: numeric strength score
 

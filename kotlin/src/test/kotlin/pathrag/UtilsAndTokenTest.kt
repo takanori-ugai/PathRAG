@@ -16,6 +16,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class UtilsAndTokenTest {
@@ -79,6 +80,26 @@ class UtilsAndTokenTest {
             runBlocking { func(listOf("x")) }
         }
     }
+
+    @Test
+    fun similarCacheRequiresSameSearchSettingsAndSuccessfulVerification() =
+        runBlocking {
+            var score = "0.9"
+            val verifier: suspend (String, String?, List<Map<String, String>>, Boolean, Boolean, Int?, Any?) -> String =
+                { _, _, _, _, _, _, _ -> score }
+            val cache = ResponseCache(
+                mapOf(
+                    "embedding_cache_config" to mapOf("enabled" to true, "similarity_threshold" to 0.5, "use_llm_check" to true),
+                    "embedding_func" to EmbeddingFunc(2, 16, { inputs -> inputs.map { doubleArrayOf(1.0, 0.0) } }),
+                    "llm_model_func" to verifier,
+                ),
+            )
+            cache.upsert("hybrid", "old", "answer", "first question", similarityScope = "topK-3")
+            assertEquals("answer", cache.handleCache("new", "similar", "hybrid", similarityScope = "topK-3"))
+            assertNull(cache.handleCache("new", "similar", "hybrid", similarityScope = "topK-10"))
+            score = "not a score"
+            assertNull(cache.handleCache("new", "similar", "hybrid", similarityScope = "topK-3"))
+        }
 
     @Test
     fun responseCache_returnsCachedAndSimilarResults() =

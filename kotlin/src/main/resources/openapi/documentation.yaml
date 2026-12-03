@@ -326,6 +326,10 @@ paths:
       responses:
         "200":
           description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GraphResponse'
 components:
   securitySchemes:
     bearerAuth:
@@ -402,11 +406,17 @@ components:
       properties:
         id:
           type: string
+        label:
+          type: string
+        type:
+          type: string
+        description:
+          type: string
         properties:
           type: object
           additionalProperties:
             type: string
-      required: [id, properties]
+      required: [id, label, type, description, properties]
     GraphEdgeDto:
       type: object
       properties:
@@ -414,22 +424,24 @@ components:
           type: string
         target:
           type: string
+        label:
+          type: string
+        weight:
+          type: number
         properties:
           type: object
           additionalProperties:
             type: string
-      required: [source, target, properties]
+      required: [source, target, label, weight, properties]
     GraphResponse:
       type: object
       properties:
         nodes:
           type: array
-          maxItems: 500
           items:
             $ref: '#/components/schemas/GraphNodeDto'
         edges:
           type: array
-          maxItems: 2000
           items:
             $ref: '#/components/schemas/GraphEdgeDto'
       required: [nodes, edges]

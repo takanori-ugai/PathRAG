@@ -1341,20 +1341,25 @@ private data class DocumentStatusResponse(
 )
 
 @Serializable
-private data class GraphNodeDto(
+internal data class GraphNodeDto(
     val id: String,
-    val properties: Map<String, String> = emptyMap(),
+    val label: String,
+    val type: String,
+    val description: String,
+    val properties: Map<String, String>,
 )
 
 @Serializable
-private data class GraphEdgeDto(
+internal data class GraphEdgeDto(
     val source: String,
     val target: String,
-    val properties: Map<String, String> = emptyMap(),
+    val label: String,
+    val weight: Double,
+    val properties: Map<String, String>,
 )
 
 @Serializable
-private data class GraphResponse(
+internal data class GraphResponse(
     val nodes: List<GraphNodeDto>,
     val edges: List<GraphEdgeDto>,
 )
@@ -1525,32 +1530,38 @@ private fun Route.documentRoutes(
     }
 }
 
+internal suspend fun readKnowledgeGraph(graph: pathrag.base.BaseGraphStorage): GraphResponse {
+    val nodes = graph.nodes().mapNotNull { id ->
+        val data = graph.getNode(id) ?: return@mapNotNull null
+        GraphNodeDto(
+            id = id,
+            label = id,
+            type = data["entity_type"]?.toString() ?: "Unknown",
+            description = data["description"]?.toString().orEmpty(),
+            properties = toStringMap(data),
+        )
+    }
+    val ids = nodes.mapTo(mutableSetOf()) { it.id }
+    val edges = graph.edges().mapNotNull { (source, target) ->
+        if (source !in ids || target !in ids) return@mapNotNull null
+        val data = graph.getEdge(source, target) ?: return@mapNotNull null
+        GraphEdgeDto(
+            source = source,
+            target = target,
+            label = data["description"]?.toString().orEmpty(),
+            weight = data["weight"]?.toString()?.toDoubleOrNull()?.takeIf { it.isFinite() } ?: 1.0,
+            properties = toStringMap(data),
+        )
+    }
+    return GraphResponse(nodes, edges)
+}
+
 private fun Route.knowledgeGraphRoutes(
     rag: PathRAG,
     userRepository: UserRepository,
 ) {
-    suspend fun respondGraph(call: ApplicationCall) {
-        val g = rag.graph()
-        val nodeIds = g.nodes()
-        val nodes =
-            nodeIds.map { id ->
-                GraphNodeDto(
-                    id = id,
-                    properties = toStringMap(g.getNode(id)),
-                )
-            }
-        val edges =
-            g
-                .edges()
-                .map { (u, v) ->
-                    GraphEdgeDto(
-                        source = u,
-                        target = v,
-                        properties = toStringMap(g.getEdge(u, v) ?: g.getEdge(v, u)),
-                    )
-                }
-        call.respond(GraphResponse(nodes, edges))
-    }
+    suspend fun respondGraph(call: ApplicationCall) = call.respond(readKnowledgeGraph(rag.graph()))
+
     route("/knowledge-graph") {
         get {
             call.withAuthenticatedUser(userRepository) { respondGraph(call) }
@@ -1563,8 +1574,7 @@ private fun Route.knowledgeGraphRoutes(
                 if (question.isNullOrBlank()) {
                     call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Missing 'query' in payload"))
                 } else {
-                    val result = rag.query(question, QueryParam(mode = "hybrid"))
-                    call.respond(mapOf("answer" to result))
+                    respondGraph(call)
                 }
             }
         }
