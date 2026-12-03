@@ -14,6 +14,8 @@ import pathrag.utils.computeMdHashId
 import pathrag.utils.computePagerankLocal
 import pathrag.utils.cosineSimilarity
 import pathrag.utils.embedNode2Vec
+import pathrag.utils.legacyRelationshipVectorId
+import pathrag.utils.relationshipVectorId
 import pathrag.utils.vectorSimilarityThreshold
 
 /**
@@ -223,7 +225,17 @@ class NanoVectorDBStorage(
                 val (entry, content) = item
                 entry.key to StoredVector(vector, content, entry.value.filterKeys { it in metaFields })
             }
-        snapshot.update { it + updated }
+        snapshot.update { existing ->
+            val legacyIds =
+                updated.mapNotNull { (id, replacement) ->
+                    val legacyId = legacyRelationshipVectorId(id, replacement.meta) ?: return@mapNotNull null
+                    val previous = existing[legacyId] ?: return@mapNotNull null
+                    legacyId.takeIf {
+                        previous.meta["src_id"] == replacement.meta["src_id"] && previous.meta["tgt_id"] == replacement.meta["tgt_id"]
+                    }
+                }
+            existing - legacyIds.toSet() + updated
+        }
     }
 
     /**
@@ -262,8 +274,16 @@ class NanoVectorDBStorage(
         srcId: String,
         tgtId: String,
     ) {
-        val relId = computeMdHashId(srcId + tgtId, prefix = "rel-")
-        snapshot.update { it - relId }
+        val relId = relationshipVectorId(srcId, tgtId)
+        val legacyId = computeMdHashId(srcId + tgtId, prefix = "rel-")
+        snapshot.update { records ->
+            val legacy = records[legacyId]?.meta
+            if (legacy?.get("src_id") == srcId && legacy["tgt_id"] == tgtId) {
+                records - relId - legacyId
+            } else {
+                records - relId
+            }
+        }
     }
 
     /**

@@ -1,8 +1,10 @@
 package pathrag.storage
 
+import com.mongodb.client.model.DeleteOneModel
 import com.mongodb.client.model.Filters
 import com.mongodb.client.model.ReplaceOneModel
 import com.mongodb.client.model.ReplaceOptions
+import com.mongodb.client.model.WriteModel
 import com.mongodb.kotlin.client.coroutine.MongoClient
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.map
@@ -16,6 +18,8 @@ import pathrag.utils.computeMdHashId
 import pathrag.utils.computePagerankLocal
 import pathrag.utils.cosineSimilarity
 import pathrag.utils.embedNode2Vec
+import pathrag.utils.endpointPairId
+import pathrag.utils.legacyRelationshipVectorId
 import pathrag.utils.log
 import pathrag.utils.vectorSimilarityThreshold
 
@@ -275,23 +279,31 @@ class MongoVectorStorage(
         }
         val opts = ReplaceOptions().upsert(true)
         val writes =
-            validPairs.mapIndexedNotNull { idx, pair ->
-                val (entry, content) = pair
-                val vector = embeddings[idx]
-                val meta = entry.value.filterKeys { metaFields.contains(it) }
-                val doc =
-                    org.bson.Document(
-                        mapOf(
-                            "_id" to entry.key,
-                            "content" to content,
-                            "embedding" to vector.toList(),
-                        ) + meta,
+            buildList<WriteModel<org.bson.Document>> {
+                validPairs.forEachIndexed { index, (entry, content) ->
+                    val meta = entry.value.filterKeys { it in metaFields }
+                    val doc =
+                        org.bson.Document(
+                            mapOf(
+                                "_id" to entry.key,
+                                "content" to content,
+                                "embedding" to embeddings[index].toList(),
+                            ) + meta,
+                        )
+                    add(ReplaceOneModel(Filters.eq("_id", entry.key), doc, opts))
+                    val legacyId = legacyRelationshipVectorId(entry.key, meta) ?: return@forEachIndexed
+                    add(
+                        DeleteOneModel(
+                            Filters.and(
+                                Filters.eq("_id", legacyId),
+                                Filters.eq("src_id", meta["src_id"]),
+                                Filters.eq("tgt_id", meta["tgt_id"]),
+                            ),
+                        ),
                     )
-                ReplaceOneModel(Filters.eq("_id", entry.key), doc, opts)
+                }
             }
-        if (writes.isNotEmpty()) {
-            collection.bulkWrite(writes)
-        }
+        collection.bulkWrite(writes)
     }
 
     /**
@@ -324,8 +336,7 @@ class MongoVectorStorage(
     /**
      * Delete the relation between two entities identified by their IDs.
      *
-     * Deletes a relation document using the legacy hashed relation ID and also removes any documents
-     * whose `src_id` and `tgt_id` fields match the provided IDs.
+     * Matches the stored endpoint metadata for either vector ID format.
      *
      * @param srcId ID of the source entity.
      * @param tgtId ID of the target entity.
@@ -334,9 +345,6 @@ class MongoVectorStorage(
         srcId: String,
         tgtId: String,
     ) {
-        val relId = computeMdHashId(srcId + tgtId, prefix = "rel-")
-        // Delete by both the hashed id (legacy) and the src/tgt metadata.
-        collection.deleteOne(Filters.eq("_id", relId))
         collection.deleteMany(Filters.and(Filters.eq("src_id", srcId), Filters.eq("tgt_id", tgtId)))
     }
 
@@ -475,8 +483,7 @@ class MongoGraphStorage(
     /**
      * Insert or replace an edge document linking two nodes using the provided edge data.
      *
-     * The stored document will include a computed `_id` (MD hash of `sourceNodeId + targetNodeId` with prefix `"edge-"`),
-     * and will always contain `src` and `tgt` fields set to the provided node IDs.
+     * Existing edges keep their ID. New edge IDs encode both endpoints before hashing.
      *
      * @param sourceNodeId The source node identifier for the edge.
      * @param targetNodeId The target node identifier for the edge.
@@ -488,17 +495,21 @@ class MongoGraphStorage(
         targetNodeId: String,
         edgeData: Map<String, Any?>,
     ) {
+        val legacyId = computeMdHashId(sourceNodeId + targetNodeId, prefix = "edge-")
+        val legacyFilter = Filters.and(Filters.eq("_id", legacyId), Filters.eq("src", sourceNodeId), Filters.eq("tgt", targetNodeId))
+        val id =
+            if (edgeCollection.find(legacyFilter).firstOrNull() != null) {
+                legacyId
+            } else {
+                endpointPairId(sourceNodeId, targetNodeId, prefix = "edge-v2-")
+            }
         val doc =
             org.bson
                 .Document(edgeData)
-                .append("_id", computeMdHashId(sourceNodeId + targetNodeId, prefix = "edge-"))
+                .append("_id", id)
                 .append("src", sourceNodeId)
                 .append("tgt", targetNodeId)
-        edgeCollection.replaceOne(
-            Filters.and(Filters.eq("src", sourceNodeId), Filters.eq("tgt", targetNodeId)),
-            doc,
-            ReplaceOptions().upsert(true),
-        )
+        edgeCollection.replaceOne(Filters.eq("_id", id), doc, ReplaceOptions().upsert(true))
     }
 
     /**

@@ -30,6 +30,7 @@ import pathrag.storage.Neo4jVectorStorage
 import pathrag.storage.NetworkXStorage
 import pathrag.utils.ResponseCache
 import pathrag.utils.computeMdHashId
+import pathrag.utils.relationshipVectorId
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import java.util.UUID
@@ -284,31 +285,38 @@ class PathRAG(
      * value is treated as empty input and no action is taken.
      * @throws IllegalStateException If embedding generation or any storage upsert fails during insertion.
      */
-    @Suppress("TooGenericExceptionCaught")
-    suspend fun ainsert(stringOrStrings: Any) =
-        documentInsertMutex.withLock {
-            val inputs =
-                when (stringOrStrings) {
-                    is String -> listOf(stringOrStrings)
-                    is Collection<*> -> stringOrStrings.filterIsInstance<String>()
-                    else -> emptyList()
-                }
-            if (inputs.isEmpty()) {
-                logger.warn { "No documents provided for insertion." }
-                return@withLock
-            }
-            val candidateDocs =
-                inputs.associate { text ->
-                    val id = computeMdHashId(text.trim(), prefix = "doc-")
-                    id to mapOf("content" to text.trim())
-                }
-            val newDocIds = fullDocs.filterKeys(candidateDocs.keys.toList())
-            val newDocs = candidateDocs.filterKeys { it in newDocIds }
-            if (newDocs.isEmpty()) return@withLock
+    suspend fun ainsert(stringOrStrings: Any) = insertDocuments(stringOrStrings)
 
-            val config = globalConfig()
-            val chunkMap = mutableMapOf<String, Map<String, Any>>()
-            newDocs.forEach { (docKey, doc) ->
+    internal suspend fun restoreGraphFromDocument(content: String) = insertDocuments(content, rebuildGraph = true)
+
+    private suspend fun insertDocuments(
+        stringOrStrings: Any,
+        rebuildGraph: Boolean = false,
+    ) = documentInsertMutex.withLock {
+        val inputs =
+            when (stringOrStrings) {
+                is String -> listOf(stringOrStrings)
+                is Collection<*> -> stringOrStrings.filterIsInstance<String>()
+                else -> emptyList()
+            }
+        if (inputs.isEmpty()) {
+            logger.warn { "No documents provided for insertion." }
+            return@withLock
+        }
+        val candidateDocs =
+            inputs.associate { text ->
+                val id = computeMdHashId(text.trim(), prefix = "doc-")
+                id to mapOf("content" to text.trim())
+            }
+        val newDocIds = fullDocs.filterKeys(candidateDocs.keys.toList())
+        val newDocs = candidateDocs.filterKeys { it in newDocIds }
+        val docsToExtract = if (rebuildGraph) candidateDocs else newDocs
+        if (docsToExtract.isEmpty()) return@withLock
+
+        val config = globalConfig()
+        val chunkMap = mutableMapOf<String, Map<String, Any>>()
+        val chunkIdsByDocument =
+            docsToExtract.mapValues { (docKey, doc) ->
                 val content = doc["content"] as String
                 val chunks =
                     chunkingByTokenSize(
@@ -317,23 +325,30 @@ class PathRAG(
                         maxTokenSize = chunkTokenSize,
                         tiktokenModel = config["tiktoken_model_name"]?.toString() ?: "gpt-4o-mini",
                     )
-                chunks.forEach { chunk ->
+                chunks.map { chunk ->
                     val content = (chunk["content"] as? String)?.trim().orEmpty()
                     val id = computeMdHashId(content, prefix = "chunk-")
                     chunkMap[id] = chunk + mapOf("content" to content, "full_doc_id" to docKey)
+                    id
                 }
             }
-            val newChunkIds = textChunks.filterKeys(chunkMap.keys.toList())
-            val newChunks = chunkMap.filterKeys { it in newChunkIds }
-            if (newChunks.isEmpty()) return@withLock
-
-            chunksVdb.upsert(newChunks)
-            if (!extractAndIndexEntities(newChunks, chunkEntityRelationGraph, entitiesVdb, relationshipsVdb, config)) {
-                return@withLock
+        val newChunkIds = textChunks.filterKeys(chunkMap.keys.toList())
+        val chunksToExtract = if (rebuildGraph) chunkMap else chunkMap.filterKeys { it in newChunkIds }
+        val failedChunks =
+            if (chunksToExtract.isEmpty()) {
+                emptySet()
+            } else {
+                extractAndIndexEntities(chunksToExtract, chunkEntityRelationGraph, entitiesVdb, relationshipsVdb, config)
             }
-            textChunks.upsert(newChunks)
-            fullDocs.upsert(newDocs)
+        val completedNewChunks = chunksToExtract.filterKeys { it in newChunkIds && it !in failedChunks }
+        if (completedNewChunks.isNotEmpty()) {
+            chunksVdb.upsert(completedNewChunks)
+            textChunks.upsert(completedNewChunks)
         }
+        val completedDocs = newDocs.filterKeys { docId -> chunkIdsByDocument.getValue(docId).none { it in failedChunks } }
+        if (completedDocs.isNotEmpty()) fullDocs.upsert(completedDocs)
+        check(failedChunks.isEmpty()) { "Entity extraction failed for chunks: ${failedChunks.joinToString()}" }
+    }
 
     /**
      * Insert a pre-built custom knowledge graph payload into the PathRAG storages synchronously.
@@ -429,7 +444,7 @@ class PathRAG(
                         "source_id" to sourceId,
                     )
                 chunkEntityRelationGraph.upsertEdge(src, tgt, data)
-                relationshipVectors[computeMdHashId(src + tgt, prefix = "rel-")] =
+                relationshipVectors[relationshipVectorId(src, tgt)] =
                     data + mapOf("src_id" to src, "tgt_id" to tgt, "content" to (rel.keywords + src + tgt + rel.description))
             }
             if (entityVectors.isNotEmpty()) entitiesVdb.upsert(entityVectors)
@@ -823,7 +838,7 @@ class PathRAG(
             )
         runCatching { chunkEntityRelationGraph.upsertEdge(srcKey, tgtKey, data) }
             .onFailure { ex -> logger.error(ex) { "Failed to upsert edge $srcKey -> $tgtKey" } }
-        val relId = computeMdHashId(srcKey + tgtKey, prefix = "rel-")
+        val relId = relationshipVectorId(srcKey, tgtKey)
         runCatching {
             relationshipsVdb.upsert(
                 mapOf(

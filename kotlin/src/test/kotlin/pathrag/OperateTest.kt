@@ -3,11 +3,16 @@ package pathrag
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import pathrag.base.BaseGraphStorage
 import pathrag.base.BaseKVStorage
 import pathrag.base.BaseVectorStorage
 import pathrag.base.QueryParam
 import pathrag.eval.RagasContextExtractor
+import pathrag.llm.stubKeywordResponse
 import pathrag.operate.chunkingByTokenSize
 import pathrag.operate.extractEntities
 import pathrag.operate.kgQuery
@@ -19,6 +24,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 private class FakeGraphStorage : BaseGraphStorage("test", emptyMap()) {
@@ -303,6 +309,31 @@ class OperateTest {
         }
 
     @Test
+    fun localPathsKeepDifferentEdgeSequencesThroughTheSameNodes() =
+        runBlocking {
+            val graph = FakeGraphStorage()
+            for (id in listOf("A", "B", "C", "D")) graph.upsertNode(id, emptyMap())
+            graph.upsertEdge("A", "B", mapOf("keywords" to "AB link"))
+            graph.upsertEdge("A", "C", mapOf("keywords" to "AC link"))
+            graph.upsertEdge("B", "C", mapOf("keywords" to "BC link"))
+            graph.upsertEdge("B", "D", mapOf("keywords" to "BD link"))
+            graph.upsertEdge("C", "D", mapOf("keywords" to "CD link"))
+            val context =
+                kgQuery(
+                    "question",
+                    graph,
+                    FakeVectorStorage("entities", listOf(mapOf("entity_name" to "A"), mapOf("entity_name" to "D"))),
+                    FakeVectorStorage("rels", emptyList()),
+                    FakeKVStorage("chunks", emptyMap()),
+                    QueryParam(mode = "local", onlyNeedContext = true),
+                    mapOf("fixed_low_level_keywords" to listOf("entities")),
+                    { _, _, _, _, _, _, _ -> error("Context uses fixed keywords") },
+                )
+            assertTrue(context.lineSequence().any { line -> listOf("AB link", "BC link", "CD link").all { it in line } })
+            assertTrue(context.lineSequence().any { line -> listOf("AC link", "BC link", "BD link").all { it in line } })
+        }
+
+    @Test
     fun graphReadReturnsPythonFieldsAndDirectedEdgeValues() =
         runBlocking {
             val graph = FakeGraphStorage()
@@ -356,7 +387,7 @@ class OperateTest {
         }
 
     @Test
-    fun malformedChunkStopsGraphGenerationBeforeWritingOtherChunks() =
+    fun malformedChunkReportsFailureAfterIndexingValidSiblings() =
         runBlocking {
             val graph = FakeGraphStorage()
             val vectors = FakeVectorStorage("vectors", emptyList())
@@ -366,8 +397,106 @@ class OperateTest {
                 }
             val config = mapOf("llm_model_func" to llm, "entity_extract_max_gleaning" to 0)
             val chunks = mapOf("one" to mapOf("content" to "valid document"), "two" to mapOf("content" to "malformed document"))
-            assertFailsWith<IllegalStateException> { extractEntities(chunks, graph, vectors, vectors, config) }
-            assertTrue(graph.nodes().isEmpty())
+            val error = assertFailsWith<IllegalStateException> { extractEntities(chunks, graph, vectors, vectors, config) }
+            assertTrue("two" in error.message.orEmpty())
+            assertEquals(listOf("A"), graph.nodes())
+        }
+
+    @Test
+    fun gleaningCountsEachChunkOnceForAnEdge() =
+        runBlocking {
+            val graph = FakeGraphStorage()
+            val vectors = FakeVectorStorage("vectors", emptyList())
+            val llm: suspend (String, String?, List<Map<String, String>>, Boolean, Boolean, Int?, Any?) -> String =
+                { prompt, _, _, _, _, _, _ ->
+                    val keywords = if (prompt == Prompts.ENTITY_CONTINUE_JSON) "gleaned" else "initial"
+                    """{"relationships":[{"src_id":"A","tgt_id":"B","weight":4,"keywords":"$keywords"}]}"""
+                }
+            val chunks = mapOf("one" to mapOf("content" to "first chunk"), "two" to mapOf("content" to "second chunk"))
+            extractEntities(chunks, graph, vectors, vectors, mapOf("llm_model_func" to llm))
+            val edge = assertNotNull(graph.getEdge("A", "B"))
+            assertEquals(8.0, edge["weight"])
+            assertEquals("gleaned<SEP>initial", edge["keywords"])
+        }
+
+    @Test
+    fun keywordStubPreservesTheEntireQuery() {
+        val query = "Tell me about:\nQuery: \"Alice\" founded Acme."
+        val prompt = Prompts.render(Prompts.KEYWORDS_EXTRACTION, mapOf("query" to query, "examples" to "Query: example"))
+        val payload = Json.parseToJsonElement(stubKeywordResponse(prompt)).jsonObject
+        for (key in listOf("high_level_keywords", "low_level_keywords")) {
+            assertEquals(
+                query,
+                payload
+                    .getValue(key)
+                    .jsonArray
+                    .single()
+                    .jsonPrimitive.content,
+            )
+        }
+    }
+
+    @Test
+    fun hybridUsesAvailableEvidenceAndRetriesBlankCompletions() =
+        runBlocking {
+            val graph = FakeGraphStorage()
+            graph.upsertNode("A", emptyMap())
+            val entities = FakeVectorStorage("entities", listOf(mapOf("entity_name" to "A")))
+            val relationships = FakeVectorStorage("relationships", emptyList())
+            val cache = ResponseCache(emptyMap())
+            var answers = 0
+
+            suspend fun query(): String =
+                kgQuery(
+                    "question",
+                    graph,
+                    entities,
+                    relationships,
+                    FakeKVStorage("chunks", emptyMap()),
+                    QueryParam(),
+                    mapOf("fixed_low_level_keywords" to listOf("A")),
+                    { _, _, _, keywordExtraction, _, _, _ ->
+                        if (keywordExtraction) {
+                            """{"high_level_keywords":[]}"""
+                        } else if (++answers == 1) {
+                            " \n\t"
+                        } else {
+                            "Answer from local evidence"
+                        }
+                    },
+                    cache,
+                )
+
+            assertEquals(Prompts.FAIL_RESPONSE, query())
+            assertEquals("Answer from local evidence", query())
+            assertEquals("Answer from local evidence", query())
+            assertEquals(2, answers)
+            assertEquals("A", entities.lastQuery)
+            assertNull(relationships.lastQuery)
+        }
+
+    @Test
+    fun hybridAppliesOneBudgetToDistinctSources() =
+        runBlocking {
+            val graph = FakeGraphStorage()
+            graph.upsertNode("A", mapOf("source_id" to "local"))
+            graph.upsertNode("B", emptyMap())
+            graph.upsertEdge("A", "B", mapOf("source_id" to "global"))
+            val global = "Global evidence"
+            val local = "Local evidence"
+            val context =
+                kgQuery(
+                    "question",
+                    graph,
+                    FakeVectorStorage("entities", listOf(mapOf("entity_name" to "A"))),
+                    FakeVectorStorage("rels", listOf(mapOf("src_id" to "A", "tgt_id" to "B"))),
+                    FakeKVStorage("chunks", mapOf("local" to mapOf("content" to local), "global" to mapOf("content" to global))),
+                    QueryParam(onlyNeedContext = true, maxTokenForTextUnit = Tokenizer.encode(global, "gpt-4o-mini").size),
+                    mapOf("fixed_low_level_keywords" to listOf("A"), "fixed_high_level_keywords" to listOf("relation")),
+                    { _, _, _, _, _, _, _ -> error("Context uses fixed keywords") },
+                )
+            assertTrue(global in context)
+            assertFalse(local in context)
         }
 
     @Test

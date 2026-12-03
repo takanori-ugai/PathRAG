@@ -63,6 +63,12 @@ private fun chatRequest(
     return ChatRequest.builder().messages(messages)
 }
 
+internal fun stubKeywordResponse(prompt: String): String {
+    val query = prompt.substringAfter(Prompts.KEYWORD_QUERY_START).substringBeforeLast(Prompts.KEYWORD_QUERY_END)
+    val keywords = JsonArray(listOf(JsonPrimitive(query)))
+    return JsonObject(mapOf("high_level_keywords" to keywords, "low_level_keywords" to keywords)).toString()
+}
+
 /**
  * Obtain a completion from an OpenAI chat model for the given prompt.
  *
@@ -98,18 +104,7 @@ suspend fun openAiComplete(
         logger.warn { "OPENAI_API_KEY not set. Falling back to stubbed response." }
         delay(50)
         return if (keywordExtraction) {
-            val query =
-                prompt
-                    .substringAfterLast("Query: ")
-                    .lineSequence()
-                    .first()
-                    .ifBlank { prompt }
-            JsonObject(
-                mapOf(
-                    "high_level_keywords" to JsonArray(listOf(JsonPrimitive(query))),
-                    "low_level_keywords" to JsonArray(listOf(JsonPrimitive(query))),
-                ),
-            ).toString()
+            stubKeywordResponse(prompt)
         } else {
             val history = historyMessages.joinToString(" ") { it["content"].orEmpty() }
             "${systemPrompt.orEmpty()} $history $prompt".trim().take(maxTokens ?: 4000)

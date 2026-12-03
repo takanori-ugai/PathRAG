@@ -334,7 +334,8 @@ class Neo4jStorage(
                             "MATCH (s:$nodeLabel)-[r:$relType]->(t:$nodeLabel) " +
                                 "RETURN s.id AS src, t.id AS tgt, coalesce(r.weight, 1.0) AS weight",
                         ).list { rec ->
-                            WeightedGraphEdge(rec.get("src").asString(), rec.get("tgt").asString(), rec.get("weight").asDouble())
+                            val weight = (rec.get("weight").asObject() as? Number)?.toDouble() ?: 1.0
+                            WeightedGraphEdge(rec.get("src").asString(), rec.get("tgt").asString(), weight)
                         }
                 labels to weightedEdges
             }

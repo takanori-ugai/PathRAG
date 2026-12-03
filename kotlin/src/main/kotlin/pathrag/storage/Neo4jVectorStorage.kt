@@ -14,6 +14,7 @@ import pathrag.base.BaseVectorStorage
 import pathrag.utils.EmbeddingFunc
 import pathrag.utils.computeMdHashId
 import pathrag.utils.cosineSimilarity
+import pathrag.utils.legacyRelationshipVectorId
 import pathrag.utils.vectorSimilarityThreshold
 
 /**
@@ -166,6 +167,13 @@ class Neo4jVectorStorage(
                         "SET v += \$meta",
                     Values.parameters("id", entry.key, "content", content, "embedding", vector.toList(), "meta", meta),
                 )
+                val legacyId = legacyRelationshipVectorId(entry.key, meta)
+                if (legacyId != null) {
+                    tx.run(
+                        "MATCH (v:$nodeLabel {id:\$id, src_id:\$src, tgt_id:\$tgt}) DETACH DELETE v",
+                        Values.parameters("id", legacyId, "src", meta["src_id"], "tgt", meta["tgt_id"]),
+                    )
+                }
             }
         }
     }
@@ -199,8 +207,7 @@ class Neo4jVectorStorage(
     /**
      * Deletes the vector node representing the relationship between two entities.
      *
-     * Removes any vector whose id equals the computed relation id for the pair or whose `src_id` and `tgt_id` properties
-     * match the provided ids.
+     * Matches the stored endpoint metadata for either vector ID format.
      *
      * @param srcId The source entity id.
      * @param tgtId The target entity id.
@@ -209,11 +216,10 @@ class Neo4jVectorStorage(
         srcId: String,
         tgtId: String,
     ) {
-        val relId = computeMdHashId(srcId + tgtId, prefix = "rel-")
         write { tx ->
             tx.run(
-                "MATCH (v:$nodeLabel) WHERE v.id = \$id OR (v.src_id = \$src AND v.tgt_id = \$tgt) DETACH DELETE v",
-                Values.parameters("id", relId, "src", srcId, "tgt", tgtId),
+                "MATCH (v:$nodeLabel {src_id:\$src, tgt_id:\$tgt}) DETACH DELETE v",
+                Values.parameters("src", srcId, "tgt", tgtId),
             )
         }
     }

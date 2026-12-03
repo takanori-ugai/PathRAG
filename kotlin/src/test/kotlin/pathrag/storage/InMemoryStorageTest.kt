@@ -3,6 +3,7 @@ package pathrag.storage
 import kotlinx.coroutines.runBlocking
 import pathrag.utils.EmbeddingFunc
 import pathrag.utils.computeMdHashId
+import pathrag.utils.relationshipVectorId
 import kotlin.io.path.createTempDirectory
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
@@ -94,6 +95,29 @@ class InMemoryStorageTest {
             assertTrue(store.query("relation", topK = 5).isNotEmpty())
             store.deleteRelationBetween("SRC", "TGT")
             assertTrue(store.query("relation", topK = 5).isEmpty())
+        }
+
+    @Test
+    fun relationshipIdsKeepCollidingLegacyEndpointPairsIndependent() =
+        runBlocking {
+            val store = NanoVectorDBStorage("relationships", emptyMap(), stubEmbeddingFunc())
+            val legacyId = computeMdHashId("ABC", prefix = "rel-")
+
+            fun relation(
+                src: String,
+                tgt: String,
+            ) = mapOf("content" to "relation", "src_id" to src, "tgt_id" to tgt)
+
+            store.upsert(mapOf(legacyId to relation("AB", "C")))
+            store.upsert(mapOf(relationshipVectorId("A", "BC") to relation("A", "BC")))
+            assertEquals(setOf("A", "AB"), store.query("relation", 5).map { it["src_id"] }.toSet())
+
+            store.deleteRelationBetween("A", "BC")
+            assertEquals("AB", store.query("relation", 5).single()["src_id"])
+            store.upsert(mapOf(relationshipVectorId("AB", "C") to relation("AB", "C")))
+            assertEquals("AB", store.query("relation", 5).single()["src_id"])
+            store.deleteRelationBetween("AB", "C")
+            assertTrue(store.query("relation", 5).isEmpty())
         }
 
     @Test

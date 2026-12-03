@@ -27,6 +27,7 @@ import pathrag.utils.ResponseCache
 import pathrag.utils.Tokenizer
 import pathrag.utils.computeArgsHash
 import pathrag.utils.computeMdHashId
+import pathrag.utils.relationshipVectorId
 import kotlin.math.min
 
 private val logger = KotlinLogging.logger("PathRAG-Operate")
@@ -125,7 +126,8 @@ suspend fun extractEntities(
     relationshipsVdb: BaseVectorStorage,
     globalConfig: Map<String, Any?>,
 ): BaseGraphStorage {
-    extractAndIndexEntities(chunks, knowledgeGraphInst, entityVdb, relationshipsVdb, globalConfig)
+    val failedChunks = extractAndIndexEntities(chunks, knowledgeGraphInst, entityVdb, relationshipsVdb, globalConfig)
+    check(failedChunks.isEmpty()) { "Entity extraction failed for chunks: ${failedChunks.joinToString()}" }
     return knowledgeGraphInst
 }
 
@@ -135,11 +137,11 @@ internal suspend fun extractAndIndexEntities(
     entityVdb: BaseVectorStorage,
     relationshipsVdb: BaseVectorStorage,
     globalConfig: Map<String, Any?>,
-): Boolean {
+): Set<String> {
     logger.info { "Extracting entities for ${chunks.size} chunks via LLM." }
 
     @Suppress("UNCHECKED_CAST")
-    val llm = globalConfig["llm_model_func"] as? LlmFunc ?: return false
+    val llm = globalConfig["llm_model_func"] as? LlmFunc ?: error("An LLM is required for entity extraction")
 
     @Suppress("UNCHECKED_CAST")
     val addonParams = globalConfig["addon_params"] as? Map<String, Any?> ?: emptyMap()
@@ -248,14 +250,14 @@ internal suspend fun extractAndIndexEntities(
                                 }
                             }
 
-                            val extracted = checkNotNull(payload) { "Entity extraction failed for chunk $chunkId" }
+                            val extracted = payload ?: return@withPermit null
 
                             val nodes =
                                 extracted.entities
                                     .mapNotNull { ent ->
-                                        val name = normalizeGraphId(ent.entityName)
+                                        val name = normalizeGraphId(cleanExtractionField(ent.entityName))
                                         if (name.isBlank()) return@mapNotNull null
-                                        val entityType = normalizeGraphId(ent.entityType).ifBlank { "UNKNOWN" }
+                                        val entityType = normalizeGraphId(cleanExtractionField(ent.entityType)).ifBlank { "UNKNOWN" }
                                         mapOf(
                                             "entity_type" to entityType,
                                             "description" to cleanExtractionField(ent.description),
@@ -267,8 +269,8 @@ internal suspend fun extractAndIndexEntities(
                             val edges =
                                 extracted.relationships
                                     .mapNotNull { rel ->
-                                        val src = normalizeGraphId(rel.srcId)
-                                        val tgt = normalizeGraphId(rel.tgtId)
+                                        val src = normalizeGraphId(cleanExtractionField(rel.srcId))
+                                        val tgt = normalizeGraphId(cleanExtractionField(rel.tgtId))
                                         if (src.isBlank() || tgt.isBlank()) return@mapNotNull null
                                         mapOf(
                                             "src_id" to src,
@@ -293,7 +295,7 @@ internal suspend fun extractAndIndexEntities(
 
     val maybeNodes = mutableMapOf<String, MutableList<Map<String, String>>>()
     val maybeEdges = mutableMapOf<Pair<String, String>, MutableList<Map<String, Any?>>>()
-    for ((nodes, edges) in results) {
+    for ((nodes, edges) in results.filterNotNull()) {
         nodes.forEach { (k, v) ->
             if (k.isBlank()) return@forEach
             val bucket = maybeNodes.getOrPut(k) { mutableListOf() }
@@ -368,14 +370,6 @@ internal suspend fun extractAndIndexEntities(
                 }.awaitAll()
         }
 
-    if (allEntitiesData.isEmpty() && allRelationshipsData.isEmpty()) {
-        logger.warn { "Didn't extract any entities and relationships, maybe your LLM is not working" }
-        return false
-    }
-
-    if (allEntitiesData.isEmpty()) logger.warn { "Didn't extract any entities" }
-    if (allRelationshipsData.isEmpty()) logger.warn { "Didn't extract any relationships" }
-
     if (allEntitiesData.isNotEmpty()) {
         val toStore =
             allEntitiesData
@@ -400,7 +394,7 @@ internal suspend fun extractAndIndexEntities(
                     val tgt = edge["tgt_id"]?.toString() ?: return@mapNotNull null
                     val description = edge["description"]?.toString() ?: ""
                     val keywords = edge["keywords"]?.toString() ?: ""
-                    val id = computeMdHashId(src + tgt, prefix = "rel-")
+                    val id = relationshipVectorId(src, tgt)
                     id to
                         mapOf(
                             "src_id" to src,
@@ -414,7 +408,9 @@ internal suspend fun extractAndIndexEntities(
         relationshipsVdb.upsert(toStore)
     }
 
-    return true
+    return orderedChunks.zip(results).mapNotNullTo(mutableSetOf()) { (entry, result) ->
+        entry.key.takeIf { result == null }
+    }
 }
 
 private suspend fun mergeNodesThenUpsert(
@@ -477,7 +473,7 @@ private suspend fun mergeEdgesThenUpsert(
     val newEdges = edgesData.filterNot { it["source_id"] in existingSources }
     val weight =
         ((alreadyEdge?.get("weight") as? Number)?.toDouble() ?: 0.0) +
-            newEdges.sumOf { (it["weight"] as Number).toDouble() }
+            newEdges.distinctBy { it["source_id"] }.sumOf { (it["weight"] as Number).toDouble() }
     val description =
         mergeDescriptions(
             "($srcId, $tgtId)",
@@ -593,6 +589,7 @@ private fun decodeExtractionPayload(raw: String): ExtractionPayload? {
     val entities = root["entities"] as? JsonArray
     val relationships = root["relationships"] as? JsonArray
     if (entities == null && relationships == null) return null
+    if (("entities" in root && entities == null) || ("relationships" in root && relationships == null)) return null
     val decodedEntities = decodeExtractionRows<LlmEntity>(entities)
     val decodedRelationships = decodeExtractionRows<LlmRelationship>(relationships)
     if (entities.orEmpty().size + relationships.orEmpty().size > 0 &&
@@ -603,15 +600,11 @@ private fun decodeExtractionPayload(raw: String): ExtractionPayload? {
     return ExtractionPayload(decodedEntities, decodedRelationships)
 }
 
-private fun cleanExtractionField(value: String): String =
-    Parser.unescapeEntities(value.trim(), false).filterNot { it in '\u0000'..'\u001f' || it in '\u007f'..'\u009f' }
+private fun String.withoutControlCharacters(): String = filterNot { it in '\u0000'..'\u001f' || it in '\u007f'..'\u009f' }
 
-internal fun normalizeGraphId(id: String): String =
-    cleanExtractionField(id)
-        .trim()
-        .trim('"')
-        .trim()
-        .uppercase()
+private fun cleanExtractionField(value: String): String = Parser.unescapeEntities(value.trim(), false).withoutControlCharacters()
+
+internal fun normalizeGraphId(id: String): String = id.withoutControlCharacters().trim { it.isWhitespace() || it == '"' }.uppercase()
 
 /**
  * Run a retrieval-augmented generation (RAG) query backed by the knowledge graph using the configured mode.
@@ -658,29 +651,32 @@ suspend fun kgQuery(
         val argsHash = computeArgsHash(similarityScope, query)
         if (answerOnly) {
             val cached = hashingKv?.handleCache(argsHash, query, queryParam.mode, similarityScope = similarityScope)
-            if (cached != null) return@withContext cached
+            if (!cached.isNullOrBlank()) return@withContext cached
         }
 
         val mode = queryParam.mode.lowercase()
         require(mode in setOf("local", "global", "hybrid")) { "Unknown query mode: ${queryParam.mode}" }
         val (llKeywords, hlKeywords) = extractKeywords(llmModel, query, globalConfig, mode)
-        if ((mode != "global" && llKeywords.isBlank()) || (mode != "local" && hlKeywords.isBlank())) {
+        val searchLocal = mode != "global" && llKeywords.isNotBlank()
+        val searchGlobal = mode != "local" && hlKeywords.isNotBlank()
+        if (!searchLocal && !searchGlobal) {
             return@withContext Prompts.FAIL_RESPONSE
         }
 
         val (llEntities, llRelations, llText) =
-            if (mode != "global") {
+            if (searchLocal) {
                 getNodeData(llKeywords, knowledgeGraphInst, entitiesVdb, textChunksDb, queryParam)
             } else {
                 Triple("", "", emptyList())
             }
         val (hlEntities, hlRelations, hlText) =
-            if (mode != "local") {
+            if (searchGlobal) {
                 getEdgeData(hlKeywords, knowledgeGraphInst, relationshipsVdb, textChunksDb, queryParam)
             } else {
                 Triple("", "", emptyList())
             }
-        val context = buildQueryContext(mode, llEntities, llRelations, llText, hlEntities, hlRelations, hlText)
+        val context =
+            buildQueryContext(mode, llEntities, llRelations, llText, hlEntities, hlRelations, hlText, queryParam.maxTokenForTextUnit)
         if (queryParam.onlyNeedContext) return@withContext context
         if (llEntities.isEmpty() && hlRelations.isEmpty()) return@withContext Prompts.FAIL_RESPONSE
 
@@ -709,10 +705,12 @@ private fun buildQueryContext(
     globalEntities: String,
     globalRelations: String,
     globalText: List<String>,
+    maxTokenForTextUnit: Int,
 ): String {
     // High-level evidence takes precedence when both retrieval branches return the same text.
+    val combinedText = truncateByToken((globalText + localText).distinct(), maxTokenForTextUnit) { it }
     val sourceRows =
-        (globalText + localText).distinct().mapIndexed { index, content ->
+        combinedText.mapIndexed { index, content ->
             listOf((index + 1).toString(), content)
         }
     val sources = if (sourceRows.isEmpty()) "" else toCsv(listOf("id", "content"), sourceRows)
@@ -751,6 +749,7 @@ private fun stripPromptEcho(
     systemPrompt: String,
     query: String,
 ): String {
+    if (completion.isBlank()) return Prompts.FAIL_RESPONSE
     val text = completion.trimStart()
     val prompt = systemPrompt.trim()
     val wrapped = text.removePrefix("<system>").trimStart()
@@ -892,7 +891,6 @@ private suspend fun buildPathRelations(
     if (adjacency.isEmpty()) return emptyList()
 
     val pathsByPair = mutableMapOf<Pair<String, String>, MutableList<List<String>>>()
-    val pathCounts = IntArray(4)
 
     val targets = targetNodes.toSet()
 
@@ -901,7 +899,6 @@ private suspend fun buildPathRelations(
         val depth = path.lastIndex
         if (depth > 0 && current in targets) {
             pathsByPair.getOrPut(path.first() to current) { mutableListOf() }.add(path)
-            pathCounts[depth]++
         }
         if (depth == 3) return
         for (neighbor in adjacency[current].orEmpty()) {
@@ -958,7 +955,7 @@ private suspend fun buildPathRelations(
     }
 
     val seen = mutableSetOf<List<String>>()
-    val pathLimit = min(15, pathCounts.sumOf { it / 2 })
+    val directedEdges = edgesList.toSet()
     val finalPaths =
         targetNodes
             .flatMap { source ->
@@ -967,8 +964,14 @@ private suspend fun buildPathRelations(
                 }
             }.sortedByDescending { it.second }
             .map { it.first }
-            .filter { seen.add(it.sorted()) }
-            .take(pathLimit)
+            .filter { path ->
+                // A reverse traversal can describe different edges when the graph has reciprocal relationships.
+                seen.add(path) &&
+                    (
+                        path.asReversed() !in seen ||
+                            path.zipWithNext().any { (src, tgt) -> (src to tgt) in directedEdges && (tgt to src) in directedEdges }
+                    )
+            }.take(15)
 
     val nodeDescriptions = mutableMapOf<String, String>()
 

@@ -56,6 +56,10 @@ Do not include information where the supporting evidence for it is not provided.
 Add sections and commentary to the response as appropriate for the length and format. Style the response in markdown.
 """
 
+    internal const val KEYWORD_QUERY_START = "-Real Data-\n######################\nQuery: "
+    internal const val KEYWORD_QUERY_END =
+        "\n######################\nThe `Output` should be human text, not unicode characters. Keep the same language as `Query`.\nOutput:"
+
     /**
      * Prompt for keyword extraction from user queries.
      */
@@ -80,12 +84,7 @@ Given the query, list both high-level and low-level keywords. High-level keyword
 {{examples}}
 
 #############################
--Real Data-
-######################
-Query: {{query}}
-######################
-The `Output` should be human text, not unicode characters. Keep the same language as `Query`.
-Output:
+${KEYWORD_QUERY_START}{{query}}${KEYWORD_QUERY_END}
 
 """
 

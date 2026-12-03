@@ -113,6 +113,29 @@ fun computeMdHashId(
     return prefix + hashText
 }
 
+private const val RELATIONSHIP_VECTOR_PREFIX = "rel-v2-"
+
+internal fun relationshipVectorId(
+    source: String,
+    target: String,
+): String = endpointPairId(source, target, RELATIONSHIP_VECTOR_PREFIX)
+
+internal fun endpointPairId(
+    source: String,
+    target: String,
+    prefix: String,
+): String = computeMdHashId("${source.length}:$source$target", prefix)
+
+internal fun legacyRelationshipVectorId(
+    newId: String,
+    metadata: Map<String, Any?>,
+): String? {
+    if (!newId.startsWith(RELATIONSHIP_VECTOR_PREFIX)) return null
+    val source = metadata["src_id"] as? String ?: return null
+    val target = metadata["tgt_id"] as? String ?: return null
+    return computeMdHashId(source + target, prefix = "rel-")
+}
+
 /**
  * Produce a higher-order wrapper that enforces a maximum number of concurrent invocations for a suspending no-argument function.
  *

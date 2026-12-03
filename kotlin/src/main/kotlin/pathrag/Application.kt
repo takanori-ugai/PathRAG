@@ -1592,8 +1592,10 @@ private suspend fun preloadKnowledgeGraphIfEmpty(
     val g = rag.graph()
     val hasNodes =
         runCatching { g.nodes().isNotEmpty() }
-            .onFailure { ex -> logger.warn(ex) { "Failed to inspect knowledge graph; skipping preload." } }
-            .getOrDefault(false)
+            .getOrElse { ex ->
+                logger.warn(ex) { "Failed to inspect knowledge graph; skipping preload." }
+                return
+            }
     if (hasNodes) return
 
     val docs =
@@ -1610,7 +1612,7 @@ private suspend fun preloadKnowledgeGraphIfEmpty(
                     File(doc.filePath).takeIf { it.exists() }?.readText()
                 }
             if (!content.isNullOrBlank()) {
-                rag.ainsert(content)
+                rag.restoreGraphFromDocument(content)
             } else {
                 logger.warn { "Skipping preload for document ${doc.id}; file missing or empty at ${doc.filePath}" }
             }
