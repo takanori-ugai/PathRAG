@@ -1,5 +1,6 @@
 package pathrag.storage
 
+import com.mongodb.client.model.Aggregates
 import com.mongodb.client.model.DeleteOneModel
 import com.mongodb.client.model.Filters
 import com.mongodb.client.model.ReplaceOneModel
@@ -409,11 +410,25 @@ class MongoGraphStorage(
      * @param nodeId Identifier of the node whose incident edges are counted.
      * @return The sum of incoming and outgoing edges, counting a self-loop twice.
      */
-    override suspend fun nodeDegree(nodeId: String): Int =
-        (
-            edgeCollection.countDocuments(Filters.eq("src", nodeId)) +
-                edgeCollection.countDocuments(Filters.eq("tgt", nodeId))
-        ).toInt()
+    override suspend fun nodeDegree(nodeId: String): Int {
+        val incidentEdges = Filters.or(Filters.eq("src", nodeId), Filters.eq("tgt", nodeId))
+        val degreeContribution = org.bson.Document("\$cond", listOf(org.bson.Document("\$eq", listOf("\$src", "\$tgt")), 2, 1))
+        val degree =
+            edgeCollection
+                .aggregate(
+                    listOf(
+                        Aggregates.match(incidentEdges),
+                        org.bson.Document(
+                            "\$group",
+                            org.bson.Document("_id", null).append(
+                                "degree",
+                                org.bson.Document("\$sum", degreeContribution),
+                            ),
+                        ),
+                    ),
+                ).firstOrNull()
+        return (degree?.get("degree") as? Number)?.toInt() ?: 0
+    }
 
     /**
      * Retrieve a node document by its identifier.
@@ -497,18 +512,16 @@ class MongoGraphStorage(
     ) {
         val legacyId = computeMdHashId(sourceNodeId + targetNodeId, prefix = "edge-")
         val legacyFilter = Filters.and(Filters.eq("_id", legacyId), Filters.eq("src", sourceNodeId), Filters.eq("tgt", targetNodeId))
-        val id =
-            if (edgeCollection.find(legacyFilter).firstOrNull() != null) {
-                legacyId
-            } else {
-                endpointPairId(sourceNodeId, targetNodeId, prefix = "edge-v2-")
-            }
         val doc =
             org.bson
                 .Document(edgeData)
-                .append("_id", id)
                 .append("src", sourceNodeId)
                 .append("tgt", targetNodeId)
+                .append("_id", legacyId)
+        if (edgeCollection.replaceOne(legacyFilter, doc).matchedCount != 0L) return
+
+        val id = endpointPairId(sourceNodeId, targetNodeId, prefix = "edge-v2-")
+        doc["_id"] = id
         edgeCollection.replaceOne(Filters.eq("_id", id), doc, ReplaceOptions().upsert(true))
     }
 
@@ -547,6 +560,8 @@ class MongoGraphStorage(
      * Generate embeddings for all nodes using the given algorithm.
      *
      * Supports directed, weighted node2vec walks and metadata embeddings.
+     * With usable edges, isolated nodes receive zero vectors in the trained space.
+     * With no usable edges, all nodes use metadata embeddings.
      *
      * @param algorithm The embedding algorithm name to use.
      * @return A pair where the first element is a flattened `DoubleArray` containing embedding vectors and the second
@@ -567,7 +582,14 @@ class MongoGraphStorage(
                 ).map { doc ->
                     WeightedGraphEdge(doc.getString("src"), doc.getString("tgt"), (doc["weight"] as? Number)?.toDouble() ?: 1.0)
                 }.toList()
-        return embedNode2Vec(labels, weightedEdges, globalConfig)
+        val (embeddings, connected) = embedNode2Vec(labels, weightedEdges, globalConfig)
+        if (connected.isEmpty()) return runMetadataEmbedding(labels)
+        val isolated = labels - connected.toSet()
+        if (isolated.isEmpty()) return embeddings to connected
+
+        // With no walks linking these nodes to the trained space, use zero vectors in that space.
+        val dimensions = embeddings.size / connected.size
+        return embeddings.copyOf(Math.multiplyExact(labels.size, dimensions)) to (connected + isolated)
     }
 
     /**

@@ -1,7 +1,9 @@
 package pathrag.utils
 
 import io.github.oshai.kotlinlogging.KotlinLogging
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -244,6 +246,11 @@ class ResponseCache(
     )
 
     private val store = ConcurrentHashMap<String, MutableMap<String, Entry>>()
+    private val writeLock = Mutex()
+
+    @Volatile
+    internal var generation: Long = 0
+        private set
     private val cachePath: String? =
         (globalConfig["cache_path"] as? String)
             ?: (globalConfig["working_dir"] as? String)?.let { "$it/llm_cache.json" }
@@ -272,6 +279,7 @@ class ResponseCache(
         content: String,
         prompt: String,
         similarityScope: String? = null,
+        expectedGeneration: Long = generation,
     ) {
         val embedCfg =
             globalConfig["embedding_cache_config"]?.takeIf { it is Map<*, *> }?.let {
@@ -287,8 +295,25 @@ class ResponseCache(
             } else {
                 null
             }
-        store.computeIfAbsent(mode) { ConcurrentHashMap() }[argsHash] = Entry(content, prompt, embedding, similarityScope)
-        persist()
+        writeLock.withLock {
+            if (generation != expectedGeneration) return
+            store.computeIfAbsent(mode) { ConcurrentHashMap() }[argsHash] = Entry(content, prompt, embedding, similarityScope)
+            persist()
+        }
+    }
+
+    internal suspend fun clear() {
+        writeLock.withLock {
+            generation++
+            store.clear()
+            cachePath?.let {
+                java.nio.file.Files
+                    .deleteIfExists(
+                        java.nio.file.Path
+                            .of(it),
+                    )
+            }
+        }
     }
 
     /**
@@ -297,9 +322,9 @@ class ResponseCache(
      * When a direct cache hit for the given `mode` and `argsHash` exists, that content is returned.
      * If not, and embedding-based caching is enabled in `globalConfig` (via `embedding_cache_config`),
      * the function computes an embedding for `prompt`, finds the best-matching cached entry by cosine similarity,
-     * and returns the cached content if the best similarity meets or exceeds the configured threshold.
-     * If `use_llm_check` is enabled in the embedding cache config and an LLM checker is available in `globalConfig`,
-     * the cached match is optionally validated by the LLM before returning.
+     * and returns a candidate only if its similarity strictly exceeds the configured threshold.
+     * With `use_llm_check` enabled, a candidate must pass verification by the configured LLM checker.
+     * If the checker is unavailable, the lookup returns a cache miss.
      *
      * @param argsHash The deterministic hash of the request arguments used for exact cache lookup.
      * @param prompt The prompt text whose embedding may be used for similarity-based matching.

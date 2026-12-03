@@ -301,6 +301,19 @@ Output:
     const val ENTITY_IF_LOOP_JSON =
         "It appears some entities/relationships may have still been missed. Answer YES | NO if there are still items that need to be added."
 
+    internal fun renderKeywordExtraction(
+        query: String,
+        examples: String,
+    ): String =
+        render(
+            KEYWORDS_EXTRACTION,
+            mapOf(
+                "query" to query,
+                // A copied prompt can contain the query delimiter inside the examples.
+                "examples" to examples.replace(KEYWORD_QUERY_START, KEYWORD_QUERY_START.replace("-Real Data-", "-Example Data-")),
+            ),
+        )
+
     /**
      * Render a prompt template using LangChain4j templating rules.
      */

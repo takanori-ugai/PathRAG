@@ -1,5 +1,7 @@
 package pathrag
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -422,7 +424,8 @@ class OperateTest {
     @Test
     fun keywordStubPreservesTheEntireQuery() {
         val query = "Tell me about:\nQuery: \"Alice\" founded Acme."
-        val prompt = Prompts.render(Prompts.KEYWORDS_EXTRACTION, mapOf("query" to query, "examples" to "Query: example"))
+        val example = Prompts.renderKeywordExtraction("An example query", "")
+        val prompt = Prompts.renderKeywordExtraction(query, example)
         val payload = Json.parseToJsonElement(stubKeywordResponse(prompt)).jsonObject
         for (key in listOf("high_level_keywords", "low_level_keywords")) {
             assertEquals(
@@ -633,6 +636,8 @@ class OperateTest {
                     llmModel = llm,
                     hashingKv = cache,
                 )
+            assertEquals("answer-question", first)
+            assertEquals(2, calls, "The first call should extract keywords and generate an answer")
             val callsAfterFirst = calls
             val second =
                 kgQuery(
@@ -648,5 +653,36 @@ class OperateTest {
                 )
             assertEquals(callsAfterFirst, calls, "LLM should not be called again on cache hit")
             assertEquals(first, second)
+
+            cache.clear()
+            val answerStarted = CompletableDeferred<Unit>()
+            val allowAnswer = CompletableDeferred<Unit>()
+            val inFlight =
+                async {
+                    kgQuery(
+                        query = "another question",
+                        knowledgeGraphInst = graph,
+                        entitiesVdb = entitiesVdb,
+                        relationshipsVdb = relationshipsVdb,
+                        textChunksDb = kv,
+                        queryParam = param,
+                        globalConfig = mapOf("keywords_examples" to Prompts.KEYWORD_QUERY_START + "Example"),
+                        llmModel = { prompt, _, _, keywordExtraction, _, _, _ ->
+                            if (keywordExtraction) {
+                                stubKeywordResponse(prompt)
+                            } else {
+                                answerStarted.complete(Unit)
+                                allowAnswer.await()
+                                "old answer"
+                            }
+                        },
+                        hashingKv = cache,
+                    )
+                }
+            answerStarted.await()
+            cache.clear()
+            allowAnswer.complete(Unit)
+            assertEquals("old answer", inFlight.await())
+            assertTrue(cache.getById(param.mode).isNullOrEmpty())
         }
 }

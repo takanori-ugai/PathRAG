@@ -4,6 +4,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlin.math.exp
+import kotlin.math.ln
 import kotlin.math.pow
 import kotlin.random.Random
 
@@ -36,7 +37,8 @@ internal suspend fun embedNode2Vec(
         val iterations = intParam("iterations", 3)
         val returnBias = bias("return_hyperparameter")
         val outwardBias = bias("inout_hyperparameter")
-        val biasScale = minOf(1.0, returnBias, outwardBias)
+        val logReturnBias = ln(returnBias)
+        val logOutwardBias = ln(outwardBias)
         val seed = (params["random_seed"] as? Number)?.toLong() ?: 3L
         val random = Random(seed)
 
@@ -61,7 +63,12 @@ internal suspend fun embedNode2Vec(
             } else {
                 IntArray(labels.size) { walkLength }
             }
-        val transitions = Array(labels.size) { outgoing[it].entries.toList() }
+        val transitions =
+            Array(labels.size) { node ->
+                outgoing[node].mapNotNull { (next, weight) ->
+                    if (weight > 0.0) next to ln(weight) else null
+                }
+            }
         val frequencies = LongArray(labels.size)
         val walks =
             buildList {
@@ -77,25 +84,26 @@ internal suspend fun embedNode2Vec(
                             val previous = if (size > 1) walk[size - 2] else -1
                             val current = walk[size - 1]
                             val neighbors = transitions[current]
-                            val maxWeight = neighbors.maxOfOrNull { it.value } ?: break
-                            if (maxWeight == 0.0) break
-                            val cumulative = DoubleArray(neighbors.size)
-                            val scale = if (previous < 0) 1.0 else biasScale
-                            for ((index, edge) in neighbors.withIndex()) {
-                                val (next, weight) = edge
-                                // The directed triangle test in graspologic checks the edge back to the previous node.
-                                val divisor =
-                                    when {
-                                        previous < 0 -> 1.0
-                                        next == previous -> returnBias
-                                        previous in outgoing[next] -> 1.0
-                                        else -> outwardBias
-                                    }
-                                val previousWeight = if (index == 0) 0.0 else cumulative[index - 1]
-                                cumulative[index] = previousWeight + (weight / maxWeight) * (scale / divisor)
-                            }
-                            if (cumulative.last() == 0.0) break
-                            walk[size++] = neighbors[sampleCumulative(cumulative, random)].key
+                            val logWeights =
+                                neighbors.map { (next, logWeight) ->
+                                    // The directed triangle test checks for an edge back to the previous node.
+                                    val logBias =
+                                        when {
+                                            previous < 0 -> 0.0
+                                            next == previous -> logReturnBias
+                                            previous in outgoing[next] -> 0.0
+                                            else -> logOutwardBias
+                                        }
+                                    logWeight - logBias
+                                }
+                            val maximum = logWeights.maxOrNull() ?: break
+                            var totalWeight = 0.0
+                            val cumulative =
+                                DoubleArray(logWeights.size) { index ->
+                                    totalWeight += exp(logWeights[index] - maximum)
+                                    totalWeight
+                                }
+                            walk[size++] = neighbors[sampleCumulative(cumulative, random)].first
                         }
                         for (index in 0 until size) frequencies[walk[index]]++
                         add(walk.copyOf(size))

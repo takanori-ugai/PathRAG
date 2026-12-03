@@ -122,7 +122,7 @@ class Neo4jVectorStorage(
                         ?: emptyMap()
                 val score = cosineSimilarity(queryEmbedding, emb)
                 if (!score.isFinite() || score < threshold) return@mapNotNull null
-                mapOf("content" to content, "score" to score) + meta
+                meta + mapOf("content" to content, "score" to score)
             }.sortedByDescending { (it["score"] as? Double) ?: 0.0 }
             .take(topK)
     }
@@ -317,6 +317,6 @@ class Neo4jVectorStorage(
                 .map(Number::toDouble)
                 .toDoubleArray()
         val score = cosineSimilarity(queryEmbedding, embedding)
-        return mapOf("content" to content, "score" to score) + meta
+        return meta + mapOf("content" to content, "score" to score)
     }
 }

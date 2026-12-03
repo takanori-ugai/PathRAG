@@ -1,6 +1,10 @@
 package pathrag.storage
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.builtins.SetSerializer
+import kotlinx.serialization.builtins.serializer
 import pathrag.utils.EmbeddingFunc
 import pathrag.utils.computeMdHashId
 import pathrag.utils.relationshipVectorId
@@ -31,11 +35,12 @@ class InMemoryStorageTest {
             val dir = createTempDirectory("pathrag-storage").toFile()
             try {
                 val config = mapOf("working_dir" to dir.path)
-                val first = JsonKVStorage<Map<String, Any>>("documents", config, null)
-                val second = JsonKVStorage<Map<String, Any>>("documents", config, null)
+                val first = JsonKVStorage.documents("documents", config)
+                val second = JsonKVStorage.documents("documents", config)
                 first.upsert(mapOf("a" to mapOf("content" to "日本語", "tokens" to 3)))
+                assertEquals(setOf("b"), second.filterKeys(listOf("a", "b")))
                 second.upsert(mapOf("b" to mapOf("content" to "other")))
-                val reopened = JsonKVStorage<Map<String, Any>>("documents", config, null)
+                val reopened = JsonKVStorage.documents("documents", config)
                 assertEquals(setOf("a", "b"), reopened.allKeys().toSet())
                 assertEquals(mapOf("content" to "日本語", "tokens" to 3), reopened.getById("a"))
 
@@ -46,6 +51,51 @@ class InMemoryStorageTest {
                 }
                 assertEquals(setOf("a", "b"), reopened.allKeys().toSet())
                 assertEquals("broken", file.readText())
+            } finally {
+                dir.deleteRecursively()
+            }
+        }
+
+    @Test
+    fun jsonStoragePreservesSetValuesAcrossReloads() =
+        runBlocking {
+            val dir = createTempDirectory("pathrag-storage").toFile()
+            try {
+                val config = mapOf("working_dir" to dir.path)
+                val serializer = SetSerializer(String.serializer())
+                val store = JsonKVStorage("sets", config, null, serializer)
+                store.upsert(mapOf("first" to setOf("a")))
+                store.upsert(mapOf("second" to setOf("b")))
+                assertEquals(setOf("a"), store.getById("first"))
+                assertEquals(setOf("a"), JsonKVStorage("sets", config, null, serializer).getById("first"))
+            } finally {
+                dir.deleteRecursively()
+            }
+        }
+
+    @Test
+    fun concurrentFileBackedEdgeMergesRetainBothSources() =
+        runBlocking {
+            val dir = createTempDirectory("pathrag-storage").toFile()
+            try {
+                val config = mapOf("working_dir" to dir.path)
+                val first = NetworkXStorage("graph", config, null)
+                val second = NetworkXStorage("graph", config, null)
+                val firstRead = CompletableDeferred<Unit>()
+                val firstCanWrite = CompletableDeferred<Unit>()
+                val pending =
+                    async {
+                        first.mergeEdge("A", "B") { previous ->
+                            firstRead.complete(Unit)
+                            firstCanWrite.await()
+                            mapOf("source_id" to listOfNotNull(previous?.get("source_id"), "one").joinToString("<SEP>"))
+                        }
+                    }
+                firstRead.await()
+                second.mergeEdge("A", "B") { mapOf("source_id" to "two") }
+                firstCanWrite.complete(Unit)
+                assertEquals("two<SEP>one", pending.await()["source_id"])
+                assertEquals("two<SEP>one", NetworkXStorage("graph", config, null).getEdge("A", "B")?.get("source_id"))
             } finally {
                 dir.deleteRecursively()
             }

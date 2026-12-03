@@ -1,6 +1,7 @@
 package pathrag.storage
 
 import io.github.oshai.kotlinlogging.KotlinLogging
+import kotlinx.serialization.KSerializer
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -19,27 +20,55 @@ import pathrag.utils.relationshipVectorId
 import pathrag.utils.vectorSimilarityThreshold
 
 /**
- * JSON key-value storage used as the default KV backend.
+ * JSON key-value storage. File-backed stores use a codec for their declared value type.
  */
-class JsonKVStorage<T : Any>(
+class JsonKVStorage<T : Any> private constructor(
     override val namespace: String,
     override val globalConfig: Map<String, Any?>,
-    private val embeddingFunc: EmbeddingFunc?,
+    encode: (Map<String, T>) -> String,
+    decode: (String) -> Map<String, T>,
 ) : BaseKVStorage<T>(namespace, globalConfig) {
-    private val snapshot =
-        FileSnapshot<Map<String, T>>(
-            globalConfig,
-            "kv-$namespace.json",
-            emptyMap(),
-            encode = { storageJson(it).toString() },
-            decode = { text ->
-                Json.parseToJsonElement(text).jsonObject.mapValues { (_, value) ->
-                    // Persisted KV records are JSON-compatible values, as in the Python storage.
-                    @Suppress("UNCHECKED_CAST")
-                    (requireNotNull(storageValue(value)) as T)
-                }
-            },
-        )
+    constructor(
+        namespace: String,
+        globalConfig: Map<String, Any?>,
+        @Suppress("UnusedParameter") embeddingFunc: EmbeddingFunc?,
+        serializer: KSerializer<T>? = null,
+    ) : this(
+        namespace,
+        globalConfig,
+        encode = { entries ->
+            val entrySerializer = requireNotNull(serializer) { "A serializer is required for file-backed KV storage" }
+            JsonObject(entries.mapValues { (_, entry) -> Json.encodeToJsonElement(entrySerializer, entry) }).toString()
+        },
+        decode = { text ->
+            val entrySerializer = requireNotNull(serializer) { "A serializer is required for file-backed KV storage" }
+            Json.parseToJsonElement(text).jsonObject.mapValues { (_, entry) -> Json.decodeFromJsonElement(entrySerializer, entry) }
+        },
+    ) {
+        require(serializer != null || (globalConfig["working_dir"] as? String).isNullOrBlank()) {
+            "A serializer is required for file-backed KV storage"
+        }
+    }
+
+    private val snapshot = FileSnapshot(globalConfig, "kv-$namespace.json", emptyMap(), encode, decode)
+
+    companion object {
+        fun documents(
+            namespace: String,
+            globalConfig: Map<String, Any?>,
+        ): JsonKVStorage<Map<String, Any>> =
+            JsonKVStorage(
+                namespace,
+                globalConfig,
+                encode = { storageJson(it).toString() },
+                decode = { text ->
+                    Json.parseToJsonElement(text).jsonObject.mapValues { (_, record) ->
+                        record.jsonObject.mapValues { (_, value) -> requireNotNull(storageValue(value)) }
+                    }
+                },
+            )
+    }
+
     private val data get() = snapshot.value
 
     /**
@@ -78,8 +107,10 @@ class JsonKVStorage<T : Any>(
      * @return The set of identifiers from `data` that are not currently stored.
      */
     override suspend fun filterKeys(data: List<String>): Set<String> {
-        val existing = allKeys().toSet()
-        return data.filterNot { existing.contains(it) }.toSet()
+        if (data.isEmpty()) return emptySet()
+        snapshot.update { it }
+        val existing = this.data
+        return data.filterNot { it in existing }.toSet()
     }
 
     /**
@@ -373,8 +404,10 @@ class NetworkXStorage(
      *
      * @return The count of edges where the node is either the source or the target.
      */
-    override suspend fun nodeDegree(nodeId: String): Int =
-        edges.keys.count { it.first == nodeId } + edges.keys.count { it.second == nodeId }
+    override suspend fun nodeDegree(nodeId: String): Int {
+        val keys = edges.keys
+        return keys.count { it.first == nodeId } + keys.count { it.second == nodeId }
+    }
 
     /**
      * Retrieve a copy of the properties for the node with the given id.
@@ -443,6 +476,30 @@ class NetworkXStorage(
         val key = sourceNodeId to targetNodeId
         snapshot.update { state ->
             state.copy(edges = state.edges + (key to (state.edges[key].orEmpty() + edgeData)))
+        }
+    }
+
+    internal suspend fun mergeEdge(
+        sourceNodeId: String,
+        targetNodeId: String,
+        merge: suspend (Map<String, Any?>?) -> Map<String, Any?>,
+    ): Map<String, Any?> {
+        val key = sourceNodeId to targetNodeId
+        snapshot.update { it }
+        while (true) {
+            val previous = edges[key]
+            val merged = previous.orEmpty() + merge(previous)
+            var committed = false
+            snapshot.update { state ->
+                // The merge can call the LLM. Retry if another writer changed the edge while the lock was released.
+                if (state.edges[key] == previous) {
+                    committed = true
+                    state.copy(edges = state.edges + (key to merged))
+                } else {
+                    state
+                }
+            }
+            if (committed) return merged
         }
     }
 

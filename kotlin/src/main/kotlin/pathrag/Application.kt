@@ -151,7 +151,7 @@ fun Application.module(env: EnvironmentConfig = EnvironmentConfig.empty()) {
     val documentRepository = DocumentRepository(uploadDir, Paths.get(workingDir, "documents.json"))
     TokenService.configure(env)
     runBlocking { createDefaultUsers(userRepository) }
-    runBlocking { preloadKnowledgeGraphIfEmpty(rag, documentRepository) }
+    runBlocking { preloadKnowledgeGraph(rag, documentRepository) }
 
     routing {
         get("/") { call.respondRedirect("/swagger") }
@@ -1585,38 +1585,41 @@ private fun Route.knowledgeGraphRoutes(
 
 private fun toStringMap(data: Map<String, Any?>?): Map<String, String> = data?.mapValues { (_, v) -> v?.toString() ?: "" } ?: emptyMap()
 
-private suspend fun preloadKnowledgeGraphIfEmpty(
+private suspend fun preloadKnowledgeGraph(
     rag: PathRAG,
     documentRepository: DocumentRepository,
 ) {
-    val g = rag.graph()
-    val hasNodes =
-        runCatching { g.nodes().isNotEmpty() }
-            .getOrElse { ex ->
-                logger.warn(ex) { "Failed to inspect knowledge graph; skipping preload." }
-                return
-            }
-    if (hasNodes) return
-
     val docs =
         runCatching { documentRepository.all() }
             .onFailure { ex -> logger.warn(ex) { "Failed to load documents for graph preload." } }
             .getOrDefault(emptyList())
     if (docs.isEmpty()) return
 
-    logger.info { "Knowledge graph empty; preloading from ${docs.size} documents." }
-    docs.forEach { doc ->
-        runCatching {
-            val content =
-                withContext(Dispatchers.IO) {
-                    File(doc.filePath).takeIf { it.exists() }?.readText()
-                }
-            if (!content.isNullOrBlank()) {
-                rag.restoreGraphFromDocument(content)
-            } else {
-                logger.warn { "Skipping preload for document ${doc.id}; file missing or empty at ${doc.filePath}" }
+    val documentsById = docs.associateBy { it.id }
+    val pending =
+        runCatching { rag.graphRestoreDocuments(documentsById.keys.toList()) }
+            .getOrElse { ex ->
+                logger.warn(ex) { "Failed to inspect graph preload state." }
+                return
             }
-        }.onFailure { ex -> logger.warn(ex) { "Failed to ingest document ${doc.id} for graph preload." } }
+    if (pending.isEmpty()) return
+
+    logger.info { "Restoring the knowledge graph from ${pending.size} documents." }
+    pending.forEach { id ->
+        val doc = documentsById[id]
+        runCatching {
+            if (doc != null) {
+                val content =
+                    withContext(Dispatchers.IO) {
+                        File(doc.filePath).readText()
+                    }
+                rag.restoreGraphFromDocument(content)
+            }
+            rag.markGraphRestoreComplete(id)
+        }.onFailure { ex ->
+            if (ex is kotlinx.coroutines.CancellationException) throw ex
+            logger.warn(ex) { "Failed to ingest document $id for graph preload." }
+        }
     }
 }
 
