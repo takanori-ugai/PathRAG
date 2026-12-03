@@ -304,10 +304,13 @@ class Neo4jVectorStorage(
         val props = node.asMap { it.asObject() }
         val meta = props.filterKeys { metaFields.contains(it) }
         val content = props["content"]?.toString().orEmpty()
-        val embedding = (props["embedding"] as? List<*>).orEmpty()
-            .filterIsInstance<Number>().map(Number::toDouble).toDoubleArray()
+        val embedding =
+            (props["embedding"] as? List<*>)
+                .orEmpty()
+                .filterIsInstance<Number>()
+                .map(Number::toDouble)
+                .toDoubleArray()
         val score = cosineSimilarity(queryEmbedding, embedding)
         return mapOf("content" to content, "score" to score) + meta
     }
-
 }

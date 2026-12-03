@@ -285,54 +285,55 @@ class PathRAG(
      * @throws IllegalStateException If embedding generation or any storage upsert fails during insertion.
      */
     @Suppress("TooGenericExceptionCaught")
-    suspend fun ainsert(stringOrStrings: Any) = documentInsertMutex.withLock {
-        val inputs =
-            when (stringOrStrings) {
-                is String -> listOf(stringOrStrings)
-                is Collection<*> -> stringOrStrings.filterIsInstance<String>()
-                else -> emptyList()
+    suspend fun ainsert(stringOrStrings: Any) =
+        documentInsertMutex.withLock {
+            val inputs =
+                when (stringOrStrings) {
+                    is String -> listOf(stringOrStrings)
+                    is Collection<*> -> stringOrStrings.filterIsInstance<String>()
+                    else -> emptyList()
+                }
+            if (inputs.isEmpty()) {
+                logger.warn { "No documents provided for insertion." }
+                return@withLock
             }
-        if (inputs.isEmpty()) {
-            logger.warn { "No documents provided for insertion." }
-            return@withLock
-        }
-        val candidateDocs =
-            inputs.associate { text ->
-                val id = computeMdHashId(text.trim(), prefix = "doc-")
-                id to mapOf("content" to text.trim())
-            }
-        val newDocIds = fullDocs.filterKeys(candidateDocs.keys.toList())
-        val newDocs = candidateDocs.filterKeys { it in newDocIds }
-        if (newDocs.isEmpty()) return@withLock
+            val candidateDocs =
+                inputs.associate { text ->
+                    val id = computeMdHashId(text.trim(), prefix = "doc-")
+                    id to mapOf("content" to text.trim())
+                }
+            val newDocIds = fullDocs.filterKeys(candidateDocs.keys.toList())
+            val newDocs = candidateDocs.filterKeys { it in newDocIds }
+            if (newDocs.isEmpty()) return@withLock
 
-        val config = globalConfig()
-        val chunkMap = mutableMapOf<String, Map<String, Any>>()
-        newDocs.forEach { (docKey, doc) ->
-            val content = doc["content"] as String
-            val chunks =
-                chunkingByTokenSize(
-                    content,
-                    overlapTokenSize = chunkOverlapTokenSize,
-                    maxTokenSize = chunkTokenSize,
-                    tiktokenModel = config["tiktoken_model_name"]?.toString() ?: "gpt-4o-mini",
-                )
-            chunks.forEach { chunk ->
-                val content = (chunk["content"] as? String)?.trim().orEmpty()
-                val id = computeMdHashId(content, prefix = "chunk-")
-                chunkMap[id] = chunk + mapOf("content" to content, "full_doc_id" to docKey)
+            val config = globalConfig()
+            val chunkMap = mutableMapOf<String, Map<String, Any>>()
+            newDocs.forEach { (docKey, doc) ->
+                val content = doc["content"] as String
+                val chunks =
+                    chunkingByTokenSize(
+                        content,
+                        overlapTokenSize = chunkOverlapTokenSize,
+                        maxTokenSize = chunkTokenSize,
+                        tiktokenModel = config["tiktoken_model_name"]?.toString() ?: "gpt-4o-mini",
+                    )
+                chunks.forEach { chunk ->
+                    val content = (chunk["content"] as? String)?.trim().orEmpty()
+                    val id = computeMdHashId(content, prefix = "chunk-")
+                    chunkMap[id] = chunk + mapOf("content" to content, "full_doc_id" to docKey)
+                }
             }
-        }
-        val newChunkIds = textChunks.filterKeys(chunkMap.keys.toList())
-        val newChunks = chunkMap.filterKeys { it in newChunkIds }
-        if (newChunks.isEmpty()) return@withLock
+            val newChunkIds = textChunks.filterKeys(chunkMap.keys.toList())
+            val newChunks = chunkMap.filterKeys { it in newChunkIds }
+            if (newChunks.isEmpty()) return@withLock
 
-        chunksVdb.upsert(newChunks)
-        if (!extractAndIndexEntities(newChunks, chunkEntityRelationGraph, entitiesVdb, relationshipsVdb, config)) {
-            return@withLock
+            chunksVdb.upsert(newChunks)
+            if (!extractAndIndexEntities(newChunks, chunkEntityRelationGraph, entitiesVdb, relationshipsVdb, config)) {
+                return@withLock
+            }
+            textChunks.upsert(newChunks)
+            fullDocs.upsert(newDocs)
         }
-        textChunks.upsert(newChunks)
-        fullDocs.upsert(newDocs)
-    }
 
     /**
      * Insert a pre-built custom knowledge graph payload into the PathRAG storages synchronously.
@@ -367,70 +368,73 @@ class PathRAG(
      * @param customKg Payload containing lists of chunks, entity inputs, and relationship inputs to upsert.
      * @throws IllegalStateException if chunk upsertion fails due to an embedding or storage error.
      */
-    suspend fun ainsertCustomKg(customKg: CustomKgPayload) = documentInsertMutex.withLock {
-        val chunks = customKg.chunks
-        val entities = customKg.entities.mapNotNull { it.toCustomEntity() }
-        val relationships = customKg.relationships.mapNotNull { it.toCustomRelationship() }
+    suspend fun ainsertCustomKg(customKg: CustomKgPayload) =
+        documentInsertMutex.withLock {
+            val chunks = customKg.chunks
+            val entities = customKg.entities.mapNotNull { it.toCustomEntity() }
+            val relationships = customKg.relationships.mapNotNull { it.toCustomRelationship() }
 
-        val chunkIdsBySource = mutableMapOf<String, String>()
-        val chunkData =
-            chunks.associate { chunk ->
-                val content = chunk.content.trim()
-                val id = computeMdHashId(content, prefix = "chunk-")
-                chunk.sourceId?.takeIf { it.isNotBlank() }?.let { chunkIdsBySource[it] = id }
-                id to mapOf("content" to content, "source_id" to chunk.sourceId.orEmpty())
-            }
-        if (chunkData.isNotEmpty()) {
-            chunksVdb.upsert(chunkData)
-            textChunks.upsert(chunkData)
-        }
-
-        suspend fun resolveSource(source: String): String =
-            chunkIdsBySource[source]
-                ?: source.takeIf { it.isNotBlank() && textChunks.getById(it) != null }
-                ?: "UNKNOWN"
-
-        val entityVectors = mutableMapOf<String, Map<String, Any?>>()
-        for (entity in entities) {
-            val name = entity.entityName
-            val description = entity.description.ifBlank { "No description provided" }
-            val sourceId = resolveSource(entity.sourceId)
-            val nodeData = mapOf(
-                "entity_type" to entity.entityType.ifBlank { "UNKNOWN" },
-                "description" to description,
-                "source_id" to sourceId,
-            )
-            chunkEntityRelationGraph.upsertNode(name, nodeData)
-            entityVectors[computeMdHashId(name, prefix = "ent-")] =
-                mapOf("content" to (name + description), "entity_name" to name, "source_id" to sourceId)
-        }
-
-        val relationshipVectors = mutableMapOf<String, Map<String, Any?>>()
-        for (rel in relationships) {
-            val src = rel.srcId
-            val tgt = rel.tgtId
-            val sourceId = resolveSource(rel.sourceId)
-            for (endpoint in listOf(src, tgt).distinct()) {
-                if (!chunkEntityRelationGraph.hasNode(endpoint)) {
-                    chunkEntityRelationGraph.upsertNode(
-                        endpoint,
-                        mapOf("source_id" to sourceId, "description" to "UNKNOWN", "entity_type" to "UNKNOWN"),
-                    )
+            val chunkIdsBySource = mutableMapOf<String, String>()
+            val chunkData =
+                chunks.associate { chunk ->
+                    val content = chunk.content.trim()
+                    val id = computeMdHashId(content, prefix = "chunk-")
+                    chunk.sourceId?.takeIf { it.isNotBlank() }?.let { chunkIdsBySource[it] = id }
+                    id to mapOf("content" to content, "source_id" to chunk.sourceId.orEmpty())
                 }
+            if (chunkData.isNotEmpty()) {
+                chunksVdb.upsert(chunkData)
+                textChunks.upsert(chunkData)
             }
-            val data = mapOf(
-                "weight" to rel.weight,
-                "description" to rel.description,
-                "keywords" to rel.keywords,
-                "source_id" to sourceId,
-            )
-            chunkEntityRelationGraph.upsertEdge(src, tgt, data)
-            relationshipVectors[computeMdHashId(src + tgt, prefix = "rel-")] =
-                data + mapOf("src_id" to src, "tgt_id" to tgt, "content" to (rel.keywords + src + tgt + rel.description))
+
+            suspend fun resolveSource(source: String): String =
+                chunkIdsBySource[source]
+                    ?: source.takeIf { it.isNotBlank() && textChunks.getById(it) != null }
+                    ?: "UNKNOWN"
+
+            val entityVectors = mutableMapOf<String, Map<String, Any?>>()
+            for (entity in entities) {
+                val name = entity.entityName
+                val description = entity.description.ifBlank { "No description provided" }
+                val sourceId = resolveSource(entity.sourceId)
+                val nodeData =
+                    mapOf(
+                        "entity_type" to entity.entityType.ifBlank { "UNKNOWN" },
+                        "description" to description,
+                        "source_id" to sourceId,
+                    )
+                chunkEntityRelationGraph.upsertNode(name, nodeData)
+                entityVectors[computeMdHashId(name, prefix = "ent-")] =
+                    mapOf("content" to (name + description), "entity_name" to name, "source_id" to sourceId)
+            }
+
+            val relationshipVectors = mutableMapOf<String, Map<String, Any?>>()
+            for (rel in relationships) {
+                val src = rel.srcId
+                val tgt = rel.tgtId
+                val sourceId = resolveSource(rel.sourceId)
+                for (endpoint in listOf(src, tgt).distinct()) {
+                    if (!chunkEntityRelationGraph.hasNode(endpoint)) {
+                        chunkEntityRelationGraph.upsertNode(
+                            endpoint,
+                            mapOf("source_id" to sourceId, "description" to "UNKNOWN", "entity_type" to "UNKNOWN"),
+                        )
+                    }
+                }
+                val data =
+                    mapOf(
+                        "weight" to rel.weight,
+                        "description" to rel.description,
+                        "keywords" to rel.keywords,
+                        "source_id" to sourceId,
+                    )
+                chunkEntityRelationGraph.upsertEdge(src, tgt, data)
+                relationshipVectors[computeMdHashId(src + tgt, prefix = "rel-")] =
+                    data + mapOf("src_id" to src, "tgt_id" to tgt, "content" to (rel.keywords + src + tgt + rel.description))
+            }
+            if (entityVectors.isNotEmpty()) entitiesVdb.upsert(entityVectors)
+            if (relationshipVectors.isNotEmpty()) relationshipsVdb.upsert(relationshipVectors)
         }
-        if (entityVectors.isNotEmpty()) entitiesVdb.upsert(entityVectors)
-        if (relationshipVectors.isNotEmpty()) relationshipsVdb.upsert(relationshipVectors)
-    }
 
     /**
      * Convert this input into a CustomKgEntity when the input has a non-blank name.

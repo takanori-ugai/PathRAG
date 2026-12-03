@@ -545,10 +545,17 @@ class MongoGraphStorage(
         val labels = nodes()
         if (labels.isEmpty()) return DoubleArray(0) to emptyList()
         if (!algorithm.equals("node2vec", ignoreCase = true)) return runMetadataEmbedding(labels)
-        val weightedEdges = edgeCollection.find()
-            .projection(org.bson.Document("src", 1).append("tgt", 1).append("weight", 1))
-            .map { doc -> WeightedGraphEdge(doc.getString("src"), doc.getString("tgt"), (doc["weight"] as? Number)?.toDouble() ?: 1.0) }
-            .toList()
+        val weightedEdges =
+            edgeCollection
+                .find()
+                .projection(
+                    org.bson
+                        .Document("src", 1)
+                        .append("tgt", 1)
+                        .append("weight", 1),
+                ).map { doc ->
+                    WeightedGraphEdge(doc.getString("src"), doc.getString("tgt"), (doc["weight"] as? Number)?.toDouble() ?: 1.0)
+                }.toList()
         return embedNode2Vec(labels, weightedEdges, globalConfig)
     }
 

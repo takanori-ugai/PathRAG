@@ -1531,28 +1531,30 @@ private fun Route.documentRoutes(
 }
 
 internal suspend fun readKnowledgeGraph(graph: pathrag.base.BaseGraphStorage): GraphResponse {
-    val nodes = graph.nodes().mapNotNull { id ->
-        val data = graph.getNode(id) ?: return@mapNotNull null
-        GraphNodeDto(
-            id = id,
-            label = id,
-            type = data["entity_type"]?.toString() ?: "Unknown",
-            description = data["description"]?.toString().orEmpty(),
-            properties = toStringMap(data),
-        )
-    }
+    val nodes =
+        graph.nodes().mapNotNull { id ->
+            val data = graph.getNode(id) ?: return@mapNotNull null
+            GraphNodeDto(
+                id = id,
+                label = id,
+                type = data["entity_type"]?.toString() ?: "Unknown",
+                description = data["description"]?.toString().orEmpty(),
+                properties = toStringMap(data),
+            )
+        }
     val ids = nodes.mapTo(mutableSetOf()) { it.id }
-    val edges = graph.edges().mapNotNull { (source, target) ->
-        if (source !in ids || target !in ids) return@mapNotNull null
-        val data = graph.getEdge(source, target) ?: return@mapNotNull null
-        GraphEdgeDto(
-            source = source,
-            target = target,
-            label = data["description"]?.toString().orEmpty(),
-            weight = data["weight"]?.toString()?.toDoubleOrNull()?.takeIf { it.isFinite() } ?: 1.0,
-            properties = toStringMap(data),
-        )
-    }
+    val edges =
+        graph.edges().mapNotNull { (source, target) ->
+            if (source !in ids || target !in ids) return@mapNotNull null
+            val data = graph.getEdge(source, target) ?: return@mapNotNull null
+            GraphEdgeDto(
+                source = source,
+                target = target,
+                label = data["description"]?.toString().orEmpty(),
+                weight = data["weight"]?.toString()?.toDoubleOrNull()?.takeIf { it.isFinite() } ?: 1.0,
+                properties = toStringMap(data),
+            )
+        }
     return GraphResponse(nodes, edges)
 }
 

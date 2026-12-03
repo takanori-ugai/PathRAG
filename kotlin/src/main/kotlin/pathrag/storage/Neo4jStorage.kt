@@ -325,16 +325,19 @@ class Neo4jStorage(
     /** Produce node2vec or PageRank/degree embeddings in node ID order. */
     override suspend fun embedNodes(algorithm: String): Pair<DoubleArray, List<String>> {
         if (!algorithm.equals("node2vec", ignoreCase = true)) return computeFallbackEmbeddings()
-        val (labels, weightedEdges) = read { tx ->
-            val labels = tx.run("MATCH (n:$nodeLabel) RETURN n.id AS id").list { it.get("id").asString() }
-            val weightedEdges = tx.run(
-                "MATCH (s:$nodeLabel)-[r:$relType]->(t:$nodeLabel) " +
-                    "RETURN s.id AS src, t.id AS tgt, coalesce(r.weight, 1.0) AS weight",
-            ).list { rec ->
-                WeightedGraphEdge(rec.get("src").asString(), rec.get("tgt").asString(), rec.get("weight").asDouble())
+        val (labels, weightedEdges) =
+            read { tx ->
+                val labels = tx.run("MATCH (n:$nodeLabel) RETURN n.id AS id").list { it.get("id").asString() }
+                val weightedEdges =
+                    tx
+                        .run(
+                            "MATCH (s:$nodeLabel)-[r:$relType]->(t:$nodeLabel) " +
+                                "RETURN s.id AS src, t.id AS tgt, coalesce(r.weight, 1.0) AS weight",
+                        ).list { rec ->
+                            WeightedGraphEdge(rec.get("src").asString(), rec.get("tgt").asString(), rec.get("weight").asDouble())
+                        }
+                labels to weightedEdges
             }
-            labels to weightedEdges
-        }
         return embedNode2Vec(labels, weightedEdges, globalConfig)
     }
 

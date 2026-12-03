@@ -29,10 +29,11 @@ internal class FileSnapshot<T : Any>(
     private val decode: (String) -> T,
 ) {
     private val mutex = Mutex()
-    private val path = (config["working_dir"] as? String)?.takeIf { it.isNotBlank() }?.let { directory ->
-        require(Path.of(filename).fileName.toString() == filename) { "Invalid storage filename: $filename" }
-        Path.of(directory, "pathrag-kotlin", filename).toAbsolutePath().normalize()
-    }
+    private val path =
+        (config["working_dir"] as? String)?.takeIf { it.isNotBlank() }?.let { directory ->
+            require(Path.of(filename).fileName.toString() == filename) { "Invalid storage filename: $filename" }
+            Path.of(directory, "pathrag-kotlin", filename).toAbsolutePath().normalize()
+        }
 
     @Volatile
     var value: T = path?.let(::load) ?: empty
@@ -63,6 +64,8 @@ internal class FileSnapshot<T : Any>(
         }
     }
 
+    // Report the path for failures from both filesystem access and the storage-specific decoder.
+    @Suppress("TooGenericExceptionCaught")
     private fun load(file: Path): T {
         if (Files.notExists(file)) return empty
         return try {
@@ -72,7 +75,10 @@ internal class FileSnapshot<T : Any>(
         }
     }
 
-    private fun write(file: Path, content: String) {
+    private fun write(
+        file: Path,
+        content: String,
+    ) {
         val temp = Files.createTempFile(file.parent, ".pathrag-", ".tmp")
         try {
             FileChannel.open(temp, StandardOpenOption.WRITE).use { channel ->
@@ -91,31 +97,86 @@ internal class FileSnapshot<T : Any>(
     }
 }
 
-internal fun storageJson(value: Any?): JsonElement = when (value) {
-    null -> JsonNull
-    is JsonElement -> value
-    is String -> JsonPrimitive(value)
-    is Boolean -> JsonPrimitive(value)
-    is Number -> JsonPrimitive(value)
-    is Map<*, *> -> JsonObject(value.entries.associate { (key, element) ->
-        require(key is String) { "Storage object keys must be strings" }
-        key to storageJson(element)
-    })
-    is Iterable<*> -> JsonArray(value.map(::storageJson))
-    is Array<*> -> JsonArray(value.map(::storageJson))
-    is DoubleArray -> JsonArray(value.map(::JsonPrimitive))
-    is IntArray -> JsonArray(value.map(::JsonPrimitive))
-    is LongArray -> JsonArray(value.map(::JsonPrimitive))
-    is FloatArray -> JsonArray(value.map(::JsonPrimitive))
-    else -> throw IllegalArgumentException("Unsupported storage value: ${value.javaClass.name}")
-}
+internal fun storageJson(value: Any?): JsonElement =
+    when (value) {
+        null -> {
+            JsonNull
+        }
 
-internal fun storageValue(value: JsonElement): Any? = when (value) {
-    JsonNull -> null
-    is JsonObject -> value.mapValues { storageValue(it.value) }
-    is JsonArray -> value.map(::storageValue)
-    is JsonPrimitive -> if (value.isString) value.content else {
-        value.booleanOrNull ?: value.intOrNull ?: value.longOrNull ?: value.doubleOrNull
-            ?: error("Unsupported JSON primitive: $value")
+        is JsonElement -> {
+            value
+        }
+
+        is String -> {
+            JsonPrimitive(value)
+        }
+
+        is Boolean -> {
+            JsonPrimitive(value)
+        }
+
+        is Number -> {
+            JsonPrimitive(value)
+        }
+
+        is Map<*, *> -> {
+            JsonObject(
+                value.entries.associate { (key, element) ->
+                    require(key is String) { "Storage object keys must be strings" }
+                    key to storageJson(element)
+                },
+            )
+        }
+
+        is Iterable<*> -> {
+            JsonArray(value.map(::storageJson))
+        }
+
+        is Array<*> -> {
+            JsonArray(value.map(::storageJson))
+        }
+
+        is DoubleArray -> {
+            JsonArray(value.map(::JsonPrimitive))
+        }
+
+        is IntArray -> {
+            JsonArray(value.map(::JsonPrimitive))
+        }
+
+        is LongArray -> {
+            JsonArray(value.map(::JsonPrimitive))
+        }
+
+        is FloatArray -> {
+            JsonArray(value.map(::JsonPrimitive))
+        }
+
+        else -> {
+            throw IllegalArgumentException("Unsupported storage value: ${value.javaClass.name}")
+        }
     }
-}
+
+internal fun storageValue(value: JsonElement): Any? =
+    when (value) {
+        JsonNull -> {
+            null
+        }
+
+        is JsonObject -> {
+            value.mapValues { storageValue(it.value) }
+        }
+
+        is JsonArray -> {
+            value.map(::storageValue)
+        }
+
+        is JsonPrimitive -> {
+            if (value.isString) {
+                value.content
+            } else {
+                value.booleanOrNull ?: value.intOrNull ?: value.longOrNull ?: value.doubleOrNull
+                    ?: error("Unsupported JSON primitive: $value")
+            }
+        }
+    }

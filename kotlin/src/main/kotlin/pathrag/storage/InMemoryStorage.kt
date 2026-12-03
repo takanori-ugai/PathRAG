@@ -24,19 +24,20 @@ class JsonKVStorage<T : Any>(
     override val globalConfig: Map<String, Any?>,
     private val embeddingFunc: EmbeddingFunc?,
 ) : BaseKVStorage<T>(namespace, globalConfig) {
-    private val snapshot = FileSnapshot<Map<String, T>>(
-        globalConfig,
-        "kv-$namespace.json",
-        emptyMap(),
-        encode = { storageJson(it).toString() },
-        decode = { text ->
-            Json.parseToJsonElement(text).jsonObject.mapValues { (_, value) ->
-                // Persisted KV records are JSON-compatible values, as in the Python storage.
-                @Suppress("UNCHECKED_CAST")
-                (requireNotNull(storageValue(value)) as T)
-            }
-        },
-    )
+    private val snapshot =
+        FileSnapshot<Map<String, T>>(
+            globalConfig,
+            "kv-$namespace.json",
+            emptyMap(),
+            encode = { storageJson(it).toString() },
+            decode = { text ->
+                Json.parseToJsonElement(text).jsonObject.mapValues { (_, value) ->
+                    // Persisted KV records are JSON-compatible values, as in the Python storage.
+                    @Suppress("UNCHECKED_CAST")
+                    (requireNotNull(storageValue(value)) as T)
+                }
+            },
+        )
     private val data get() = snapshot.value
 
     /**
@@ -106,27 +107,35 @@ class NanoVectorDBStorage(
     private val metaFields: Set<String> = setOf("entity_name", "full_doc_id", "source_id", "src_id", "tgt_id"),
 ) : BaseVectorStorage(namespace, globalConfig) {
     private val logger = KotlinLogging.logger("PathRAG-NanoVectorDBStorage")
-    @Serializable
-    private data class VectorRecord(val embedding: DoubleArray, val content: String, val meta: JsonObject)
 
-    private val snapshot = FileSnapshot<Map<String, StoredVector>>(
-        globalConfig,
-        "vector-$namespace.json",
-        emptyMap(),
-        encode = { entries ->
-            Json.encodeToString(entries.mapValues { (_, entry) ->
-                VectorRecord(entry.embedding, entry.content, storageJson(entry.meta).jsonObject)
-            })
-        },
-        decode = { text ->
-            Json.decodeFromString<Map<String, VectorRecord>>(text).mapValues { (_, record) ->
-                require(record.embedding.size == embeddingFunc.embeddingDim) {
-                    "Vector dimension ${record.embedding.size} does not match configured dimension ${embeddingFunc.embeddingDim}"
-                }
-                StoredVector(record.embedding, record.content, record.meta.mapValues { storageValue(it.value) })
-            }
-        },
+    @Serializable
+    private data class VectorRecord(
+        val embedding: DoubleArray,
+        val content: String,
+        val meta: JsonObject,
     )
+
+    private val snapshot =
+        FileSnapshot<Map<String, StoredVector>>(
+            globalConfig,
+            "vector-$namespace.json",
+            emptyMap(),
+            encode = { entries ->
+                Json.encodeToString(
+                    entries.mapValues { (_, entry) ->
+                        VectorRecord(entry.embedding, entry.content, storageJson(entry.meta).jsonObject)
+                    },
+                )
+            },
+            decode = { text ->
+                Json.decodeFromString<Map<String, VectorRecord>>(text).mapValues { (_, record) ->
+                    require(record.embedding.size == embeddingFunc.embeddingDim) {
+                        "Vector dimension ${record.embedding.size} does not match configured dimension ${embeddingFunc.embeddingDim}"
+                    }
+                    StoredVector(record.embedding, record.content, record.meta.mapValues { storageValue(it.value) })
+                }
+            },
+        )
     private val entries get() = snapshot.value
 
     /**
@@ -209,10 +218,11 @@ class NanoVectorDBStorage(
                 throw e
             }
         check(embeddings.size == validPairs.size) { "Embedding count does not match vector count in '$namespace'" }
-        val updated = validPairs.zip(embeddings).associate { (item, vector) ->
-            val (entry, content) = item
-            entry.key to StoredVector(vector, content, entry.value.filterKeys { it in metaFields })
-        }
+        val updated =
+            validPairs.zip(embeddings).associate { (item, vector) ->
+                val (entry, content) = item
+                entry.key to StoredVector(vector, content, entry.value.filterKeys { it in metaFields })
+            }
         snapshot.update { it + updated }
     }
 
@@ -280,32 +290,41 @@ class NetworkXStorage(
     }
 
     @Serializable
-    private data class GraphRecord(val nodes: Map<String, JsonObject>, val edges: List<EdgeRecord>)
+    private data class GraphRecord(
+        val nodes: Map<String, JsonObject>,
+        val edges: List<EdgeRecord>,
+    )
 
     @Serializable
-    private data class EdgeRecord(val source: String, val target: String, val properties: JsonObject)
-
-    private val snapshot = FileSnapshot(
-        globalConfig,
-        "graph-$namespace.json",
-        GraphState(),
-        encode = { state ->
-            val nodes = state.nodes.mapValues { storageJson(it.value).jsonObject }
-            val edges = state.edges.map { (endpoints, properties) ->
-                EdgeRecord(endpoints.first, endpoints.second, storageJson(properties).jsonObject)
-            }
-            Json.encodeToString(GraphRecord(nodes, edges))
-        },
-        decode = { text ->
-            val record = Json.decodeFromString<GraphRecord>(text)
-            GraphState(
-                record.nodes.mapValues { (_, props) -> props.mapValues { storageValue(it.value) } },
-                record.edges.associate { edge ->
-                    (edge.source to edge.target) to edge.properties.mapValues { storageValue(it.value) }
-                },
-            )
-        },
+    private data class EdgeRecord(
+        val source: String,
+        val target: String,
+        val properties: JsonObject,
     )
+
+    private val snapshot =
+        FileSnapshot(
+            globalConfig,
+            "graph-$namespace.json",
+            GraphState(),
+            encode = { state ->
+                val nodes = state.nodes.mapValues { storageJson(it.value).jsonObject }
+                val edges =
+                    state.edges.map { (endpoints, properties) ->
+                        EdgeRecord(endpoints.first, endpoints.second, storageJson(properties).jsonObject)
+                    }
+                Json.encodeToString(GraphRecord(nodes, edges))
+            },
+            decode = { text ->
+                val record = Json.decodeFromString<GraphRecord>(text)
+                GraphState(
+                    record.nodes.mapValues { (_, props) -> props.mapValues { storageValue(it.value) } },
+                    record.edges.associate { edge ->
+                        (edge.source to edge.target) to edge.properties.mapValues { storageValue(it.value) }
+                    },
+                )
+            },
+        )
     private val nodes get() = snapshot.value.nodes
     private val edges get() = snapshot.value.edges
 
@@ -334,7 +353,8 @@ class NetworkXStorage(
      *
      * @return The count of edges where the node is either the source or the target.
      */
-    override suspend fun nodeDegree(nodeId: String): Int = edges.keys.count { it.first == nodeId } + edges.keys.count { it.second == nodeId }
+    override suspend fun nodeDegree(nodeId: String): Int =
+        edges.keys.count { it.first == nodeId } + edges.keys.count { it.second == nodeId }
 
     /**
      * Retrieve a copy of the properties for the node with the given id.
@@ -365,8 +385,7 @@ class NetworkXStorage(
     override suspend fun getNodeEdges(sourceNodeId: String): List<Pair<String, String>> =
         edges.keys.filter { it.first == sourceNodeId || it.second == sourceNodeId }
 
-    override suspend fun getNodeOutEdges(nodeId: String): List<Pair<String, String>> =
-        edges.keys.filter { it.first == nodeId }
+    override suspend fun getNodeOutEdges(nodeId: String): List<Pair<String, String>> = edges.keys.filter { it.first == nodeId }
 
     /**
      * Upserts a node's properties into the graph and invalidates the cached PageRank.
@@ -470,9 +489,10 @@ class NetworkXStorage(
     override suspend fun embedNodes(algorithm: String): Pair<DoubleArray, List<String>> {
         if (algorithm.equals("node2vec", ignoreCase = true)) {
             val state = snapshot.value
-            val weightedEdges = state.edges.map { (endpoints, properties) ->
-                WeightedGraphEdge(endpoints.first, endpoints.second, (properties["weight"] as? Number)?.toDouble() ?: 1.0)
-            }
+            val weightedEdges =
+                state.edges.map { (endpoints, properties) ->
+                    WeightedGraphEdge(endpoints.first, endpoints.second, (properties["weight"] as? Number)?.toDouble() ?: 1.0)
+                }
             return embedNode2Vec(state.nodes.keys.toList(), weightedEdges, globalConfig)
         }
         val labels = nodes()

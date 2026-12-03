@@ -129,7 +129,6 @@ suspend fun extractEntities(
     return knowledgeGraphInst
 }
 
-
 internal suspend fun extractAndIndexEntities(
     chunks: Map<String, Map<String, Any>>,
     knowledgeGraphInst: BaseGraphStorage,
@@ -227,10 +226,11 @@ internal suspend fun extractAndIndexEntities(
                                     appendHistory(history, "assistant", gleanResponse)
                                     val gleanPayload = decodePayload(gleanResponse)
                                     if (gleanPayload != null) {
-                                        payload = ExtractionPayload(
-                                            entities = payload?.entities.orEmpty() + gleanPayload.entities,
-                                            relationships = payload?.relationships.orEmpty() + gleanPayload.relationships,
-                                        )
+                                        payload =
+                                            ExtractionPayload(
+                                                entities = payload?.entities.orEmpty() + gleanPayload.entities,
+                                                relationships = payload?.relationships.orEmpty() + gleanPayload.relationships,
+                                            )
                                     }
 
                                     if (gleanIndex == entityExtractMaxGleaning - 1) break
@@ -438,11 +438,19 @@ private suspend fun mergeNodesThenUpsert(
             .maxByOrNull { it.value }
             ?.key
             ?: "UNKNOWN"
-    val description = mergeDescriptions(
-        entityName, newNodes.mapNotNull { it["description"] }, previousDescription, globalConfig, llm, language,
-    )
-    val sourceId = (previousSources + nodesData.mapNotNull { it["source_id"] })
-        .distinct().joinToString(Prompts.GRAPH_FIELD_SEP)
+    val description =
+        mergeDescriptions(
+            entityName,
+            newNodes.mapNotNull { it["description"] },
+            previousDescription,
+            globalConfig,
+            llm,
+            language,
+        )
+    val sourceId =
+        (previousSources + nodesData.mapNotNull { it["source_id"] })
+            .distinct()
+            .joinToString(Prompts.GRAPH_FIELD_SEP)
 
     val nodeData =
         mapOf(
@@ -467,19 +475,27 @@ private suspend fun mergeEdgesThenUpsert(
     val previousSources = splitBySep(alreadyEdge?.get("source_id")?.toString().orEmpty(), Prompts.GRAPH_FIELD_SEP)
     val existingSources = previousSources.toSet()
     val newEdges = edgesData.filterNot { it["source_id"] in existingSources }
-    val weight = ((alreadyEdge?.get("weight") as? Number)?.toDouble() ?: 0.0) +
-        newEdges.sumOf { (it["weight"] as Number).toDouble() }
-    val description = mergeDescriptions(
-        "($srcId, $tgtId)",
-        newEdges.mapNotNull { it["description"]?.toString() },
-        alreadyEdge?.get("description")?.toString().orEmpty(),
-        globalConfig, llm, language,
-    )
+    val weight =
+        ((alreadyEdge?.get("weight") as? Number)?.toDouble() ?: 0.0) +
+            newEdges.sumOf { (it["weight"] as Number).toDouble() }
+    val description =
+        mergeDescriptions(
+            "($srcId, $tgtId)",
+            newEdges.mapNotNull { it["description"]?.toString() },
+            alreadyEdge?.get("description")?.toString().orEmpty(),
+            globalConfig,
+            llm,
+            language,
+        )
     val previousKeywords = splitBySep(alreadyEdge?.get("keywords")?.toString().orEmpty(), Prompts.GRAPH_FIELD_SEP)
-    val keywords = (newEdges.flatMap { splitBySep(it["keywords"]?.toString().orEmpty(), Prompts.GRAPH_FIELD_SEP) } + previousKeywords)
-        .toSortedSet().joinToString(Prompts.GRAPH_FIELD_SEP)
-    val sourceId = (previousSources + edgesData.mapNotNull { it["source_id"]?.toString() })
-        .distinct().joinToString(Prompts.GRAPH_FIELD_SEP)
+    val keywords =
+        (newEdges.flatMap { splitBySep(it["keywords"]?.toString().orEmpty(), Prompts.GRAPH_FIELD_SEP) } + previousKeywords)
+            .toSortedSet()
+            .joinToString(Prompts.GRAPH_FIELD_SEP)
+    val sourceId =
+        (previousSources + edgesData.mapNotNull { it["source_id"]?.toString() })
+            .distinct()
+            .joinToString(Prompts.GRAPH_FIELD_SEP)
 
     knowledgeGraphInst.upsertEdge(
         srcId,
@@ -581,14 +597,21 @@ private fun decodeExtractionPayload(raw: String): ExtractionPayload? {
     val decodedRelationships = decodeExtractionRows<LlmRelationship>(relationships)
     if (entities.orEmpty().size + relationships.orEmpty().size > 0 &&
         decodedEntities.isEmpty() && decodedRelationships.isEmpty()
-    ) return null
+    ) {
+        return null
+    }
     return ExtractionPayload(decodedEntities, decodedRelationships)
 }
 
 private fun cleanExtractionField(value: String): String =
     Parser.unescapeEntities(value.trim(), false).filterNot { it in '\u0000'..'\u001f' || it in '\u007f'..'\u009f' }
 
-internal fun normalizeGraphId(id: String): String = cleanExtractionField(id).trim().trim('"').trim().uppercase()
+internal fun normalizeGraphId(id: String): String =
+    cleanExtractionField(id)
+        .trim()
+        .trim('"')
+        .trim()
+        .uppercase()
 
 /**
  * Run a retrieval-augmented generation (RAG) query backed by the knowledge graph using the configured mode.
@@ -661,15 +684,20 @@ suspend fun kgQuery(
         if (queryParam.onlyNeedContext) return@withContext context
         if (llEntities.isEmpty() && hlRelations.isEmpty()) return@withContext Prompts.FAIL_RESPONSE
 
-        val systemPrompt = Prompts.render(
-            Prompts.RAG_RESPONSE,
-            mapOf("context_data" to context, "response_type" to queryParam.responseType),
-        )
+        val systemPrompt =
+            Prompts.render(
+                Prompts.RAG_RESPONSE,
+                mapOf("context_data" to context, "response_type" to queryParam.responseType),
+            )
         if (queryParam.onlyNeedPrompt) return@withContext systemPrompt
 
         val completion = llmModel(query, systemPrompt, emptyList(), false, queryParam.stream, null, hashingKv)
         val response = stripPromptEcho(completion, systemPrompt, query)
-        if (answerOnly && response != Prompts.FAIL_RESPONSE) hashingKv?.upsert(queryParam.mode, argsHash, response, query, similarityScope = similarityScope)
+        if (answerOnly &&
+            response != Prompts.FAIL_RESPONSE
+        ) {
+            hashingKv?.upsert(queryParam.mode, argsHash, response, query, similarityScope = similarityScope)
+        }
         response
     }
 
@@ -683,9 +711,10 @@ private fun buildQueryContext(
     globalText: List<String>,
 ): String {
     // High-level evidence takes precedence when both retrieval branches return the same text.
-    val sourceRows = (globalText + localText).distinct().mapIndexed { index, content ->
-        listOf((index + 1).toString(), content)
-    }
+    val sourceRows =
+        (globalText + localText).distinct().mapIndexed { index, content ->
+            listOf((index + 1).toString(), content)
+        }
     val sources = if (sourceRows.isEmpty()) "" else toCsv(listOf("id", "content"), sourceRows)
     return buildString {
         if (mode == "hybrid") appendLine()
@@ -706,7 +735,10 @@ private fun buildQueryContext(
 
 private val backtickRuns = Regex("`+")
 
-private fun StringBuilder.appendCsvSection(title: String, csv: String) {
+private fun StringBuilder.appendCsvSection(
+    title: String,
+    csv: String,
+) {
     val fence = "`".repeat(maxOf(3, (backtickRuns.findAll(csv).maxOfOrNull { it.value.length } ?: 0) + 1))
     appendLine("-----$title-----")
     appendLine("${fence}csv")
@@ -714,13 +746,22 @@ private fun StringBuilder.appendCsvSection(title: String, csv: String) {
     appendLine(fence)
 }
 
-private fun stripPromptEcho(completion: String, systemPrompt: String, query: String): String {
+private fun stripPromptEcho(
+    completion: String,
+    systemPrompt: String,
+    query: String,
+): String {
     val text = completion.trimStart()
     val prompt = systemPrompt.trim()
     val wrapped = text.removePrefix("<system>").trimStart()
     if (!wrapped.startsWith(prompt)) return completion
 
-    var answer = wrapped.removePrefix(prompt).trimStart().removePrefix("</system>").trimStart()
+    var answer =
+        wrapped
+            .removePrefix(prompt)
+            .trimStart()
+            .removePrefix("</system>")
+            .trimStart()
     val userTurn = Regex("""\A(?:user[ \t]*:?\s+)?${Regex.escape(query)}(?=\s|\z)""", RegexOption.IGNORE_CASE)
     val echoedQuery = userTurn.find(answer)
     if (echoedQuery != null) {
@@ -797,22 +838,29 @@ private suspend fun findMostRelatedTextUnitFromEntities(
         ids.forEach { firstRank.putIfAbsent(it, rank) }
         val name = node.getValue("entity_name").toString()
         for ((_, neighbor) in graph.getNodeOutEdges(name).orEmpty()) {
-            val sharedSources = neighborSources.getOrPut(neighbor) {
-                sourceIds(graph.getNode(neighbor)?.get("source_id")).toSet()
-            }
+            val sharedSources =
+                neighborSources.getOrPut(neighbor) {
+                    sourceIds(graph.getNode(neighbor)?.get("source_id")).toSet()
+                }
             for (id in ids) {
                 if (id in sharedSources) relationCounts.merge(id, 1, Int::plus)
             }
         }
     }
-    val orderedIds = firstRank.keys.sortedWith(
-        compareBy<String> { firstRank.getValue(it) }.thenByDescending { relationCounts[it] ?: 0 },
-    )
+    val orderedIds =
+        firstRank.keys.sortedWith(
+            compareBy<String> { firstRank.getValue(it) }.thenByDescending { relationCounts[it] ?: 0 },
+        )
     return retrieveTextUnits(orderedIds, textChunksDb, queryParam.maxTokenForTextUnit)
 }
 
 private fun sourceIds(value: Any?): List<String> =
-    value?.toString().orEmpty().split(Prompts.GRAPH_FIELD_SEP, ",").map(String::trim).filter(String::isNotEmpty)
+    value
+        ?.toString()
+        .orEmpty()
+        .split(Prompts.GRAPH_FIELD_SEP, ",")
+        .map(String::trim)
+        .filter(String::isNotEmpty)
 
 private suspend fun retrieveTextUnits(
     ids: List<String>,
@@ -820,9 +868,10 @@ private suspend fun retrieveTextUnits(
     budget: Int,
 ): List<String> {
     if (ids.isEmpty() || budget <= 0) return emptyList()
-    val contents = textChunksDb.getByIds(ids).mapNotNull { chunk ->
-        (chunk?.get("content") as? String)?.takeIf { it.isNotBlank() }
-    }
+    val contents =
+        textChunksDb.getByIds(ids).mapNotNull { chunk ->
+            (chunk?.get("content") as? String)?.takeIf { it.isNotBlank() }
+        }
     return truncateByToken(contents, budget) { it }
 }
 
@@ -846,6 +895,7 @@ private suspend fun buildPathRelations(
     val pathCounts = IntArray(4)
 
     val targets = targetNodes.toSet()
+
     fun visit(path: List<String>) {
         val current = path.last()
         val depth = path.lastIndex
@@ -910,31 +960,35 @@ private suspend fun buildPathRelations(
     val seen = mutableSetOf<List<String>>()
     val pathLimit = min(15, pathCounts.sumOf { it / 2 })
     val finalPaths =
-        targetNodes.flatMap { source ->
-            targetNodes.flatMap { target ->
-                bfsWeightedPaths(source, target, pathsByPair[source to target].orEmpty(), threshold = 0.3, alpha = 0.8)
-            }
-        }.sortedByDescending { it.second }
+        targetNodes
+            .flatMap { source ->
+                targetNodes.flatMap { target ->
+                    bfsWeightedPaths(source, target, pathsByPair[source to target].orEmpty(), threshold = 0.3, alpha = 0.8)
+                }
+            }.sortedByDescending { it.second }
             .map { it.first }
             .filter { seen.add(it.sorted()) }
             .take(pathLimit)
 
     val nodeDescriptions = mutableMapOf<String, String>()
-    suspend fun nodeDescription(id: String): String = nodeDescriptions.getOrPut(id) {
-        val node = knowledgeGraphInst.getNode(id) ?: return@getOrPut "The entity $id"
-        val type = node["entity_type"] ?: "UNKNOWN"
-        val description = node["description"]?.toString().orEmpty()
-        "The entity $id is a $type with the description($description)"
-    }
+
+    suspend fun nodeDescription(id: String): String =
+        nodeDescriptions.getOrPut(id) {
+            val node = knowledgeGraphInst.getNode(id) ?: return@getOrPut "The entity $id"
+            val type = node["entity_type"] ?: "UNKNOWN"
+            val description = node["description"]?.toString().orEmpty()
+            "The entity $id is a $type with the description($description)"
+        }
 
     suspend fun describePath(path: List<String>): String? {
         val edgePrefix = if (path.size == 4) "through edge (" else "through edge("
         return buildString {
             for ((index, pair) in path.zipWithNext().withIndex()) {
                 val (source, target) = pair
-                val edge = knowledgeGraphInst.getEdge(source, target)
-                    ?: knowledgeGraphInst.getEdge(target, source)
-                    ?: return null
+                val edge =
+                    knowledgeGraphInst.getEdge(source, target)
+                        ?: knowledgeGraphInst.getEdge(target, source)
+                        ?: return null
                 if (index > 0) append("and")
                 append(nodeDescription(source))
                 append(edgePrefix)
@@ -954,7 +1008,11 @@ private suspend fun buildPathRelations(
     return truncateByToken(described, queryParam.maxTokenForLocalContext) { it }.asReversed()
 }
 
-private fun <T> truncateByToken(items: List<T>, maxToken: Int, text: (T) -> String): List<T> {
+private fun <T> truncateByToken(
+    items: List<T>,
+    maxToken: Int,
+    text: (T) -> String,
+): List<T> {
     if (maxToken <= 0) return emptyList()
     var remaining = maxToken
     return items.takeWhile {
@@ -1000,15 +1058,17 @@ private suspend fun extractKeywords(
         (globalConfig["fixed_low_level_keywords"] as? Collection<*>)
             ?.mapNotNull { it?.toString()?.takeIf { s -> s.isNotBlank() } }
             ?: emptyList()
-    val hasRequiredOverrides = (mode == "global" || configuredLow.isNotEmpty()) &&
-        (mode == "local" || configuredHigh.isNotEmpty())
+    val hasRequiredOverrides =
+        (mode == "global" || configuredLow.isNotEmpty()) &&
+            (mode == "local" || configuredHigh.isNotEmpty())
     if (hasRequiredOverrides) return configuredLow.joinToString(", ") to configuredHigh.joinToString(", ")
 
     val addon = globalConfig["addon_params"] as? Map<*, *>
     val count = (addon?.get("example_number") as? Number)?.toInt()
     val defaultExamples = Prompts.KEYWORDS_EXTRACTION_EXAMPLES
-    val examples = (globalConfig["keywords_examples"] as? String)?.takeIf { it.isNotBlank() }
-        ?: defaultExamples.take(count?.takeIf { it > 0 } ?: defaultExamples.size).joinToString("\n")
+    val examples =
+        (globalConfig["keywords_examples"] as? String)?.takeIf { it.isNotBlank() }
+            ?: defaultExamples.take(count?.takeIf { it > 0 } ?: defaultExamples.size).joinToString("\n")
     val prompt =
         Prompts.render(
             Prompts.KEYWORDS_EXTRACTION,
@@ -1021,8 +1081,18 @@ private suspend fun extractKeywords(
     val parsed =
         runCatching { llmJson.decodeFromString<KeywordPayload>(extractJsonPayload(raw)) }
             .getOrElse { KeywordPayload() }
-    val hl = configuredHigh.ifEmpty { parsed.highLevel }.map(String::trim).filter(String::isNotEmpty).joinToString(", ")
-    val ll = configuredLow.ifEmpty { parsed.lowLevel }.map(String::trim).filter(String::isNotEmpty).joinToString(", ")
+    val hl =
+        configuredHigh
+            .ifEmpty { parsed.highLevel }
+            .map(String::trim)
+            .filter(String::isNotEmpty)
+            .joinToString(", ")
+    val ll =
+        configuredLow
+            .ifEmpty { parsed.lowLevel }
+            .map(String::trim)
+            .filter(String::isNotEmpty)
+            .joinToString(", ")
     return ll to hl
 }
 
@@ -1050,13 +1120,14 @@ private suspend fun getEdgeData(
             }
         }
 
-    val edges = truncateByToken(
-        rankedEdges.sortedWith(
-            compareByDescending<Map<String, Any?>> { (it["rank"] as Number).toInt() }
-                .thenByDescending { (it["weight"] as? Number)?.toDouble() ?: 1.0 },
-        ),
-        queryParam.maxTokenForGlobalContext,
-    ) { it["description"]?.toString().orEmpty() }
+    val edges =
+        truncateByToken(
+            rankedEdges.sortedWith(
+                compareByDescending<Map<String, Any?>> { (it["rank"] as Number).toInt() }
+                    .thenByDescending { (it["weight"] as? Number)?.toDouble() ?: 1.0 },
+            ),
+            queryParam.maxTokenForGlobalContext,
+        ) { it["description"]?.toString().orEmpty() }
 
     if (edges.isEmpty()) return Triple("", "", emptyList())
 
@@ -1083,14 +1154,16 @@ private suspend fun getEdgeData(
             }
         }
 
-    val limitedNodes = truncateByToken(nodeDatas, queryParam.maxTokenForLocalContext) {
-        it["description"].toString()
-    }
-    val textUnits = retrieveTextUnits(
-        edges.flatMap { sourceIds(it["source_id"]) }.distinct(),
-        textChunksDb,
-        queryParam.maxTokenForTextUnit,
-    )
+    val limitedNodes =
+        truncateByToken(nodeDatas, queryParam.maxTokenForLocalContext) {
+            it["description"].toString()
+        }
+    val textUnits =
+        retrieveTextUnits(
+            edges.flatMap { sourceIds(it["source_id"]) }.distinct(),
+            textChunksDb,
+            queryParam.maxTokenForTextUnit,
+        )
 
     val entitiesCsv =
         toCsv(

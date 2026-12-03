@@ -55,33 +55,45 @@ class Neo4jIntegrationTest {
                     every { list<Any?>(any<Function<Record, Any?>>()) } returns emptyList()
                 }
 
-            fun candidate(content: String, embedding: List<Double>): Record {
+            fun candidate(
+                content: String,
+                embedding: List<Double>,
+            ): Record {
                 val node = mockk<Node>()
                 every { node.asMap(any<Function<Value, Any?>>()) } returns mapOf("content" to content, "embedding" to embedding)
                 return mockk<Record>().also { every { it["node"].asNode() } returns node }
             }
 
-            val indexCandidates = listOf(
-                candidate("partial", listOf(1.0, 1.0)),
-                candidate("unrelated", listOf(0.0, 1.0)),
-                candidate("best", listOf(1.0, 0.0)),
-            )
+            val indexCandidates =
+                listOf(
+                    candidate("partial", listOf(1.0, 1.0)),
+                    candidate("unrelated", listOf(0.0, 1.0)),
+                    candidate("best", listOf(1.0, 0.0)),
+                )
             val online = mockk<Record>().also { every { it.get("state") } returns Values.value("ONLINE") }
 
             every { tx.run(any<String>(), any<Value>()) } answers {
                 val q = firstArg<String>()
                 queries.add(q)
                 when {
-                    "db.index.vector.queryNodes" in q -> stubResult().also { result ->
-                        every { result.list<Any?>(any<Function<Record, Any?>>()) } answers {
-                            val convert = firstArg<Function<Record, Any?>>()
-                            indexCandidates.map(convert::apply)
+                    "db.index.vector.queryNodes" in q -> {
+                        stubResult().also { result ->
+                            every { result.list<Any?>(any<Function<Record, Any?>>()) } answers {
+                                val convert = firstArg<Function<Record, Any?>>()
+                                indexCandidates.map(convert::apply)
+                            }
                         }
                     }
-                    q.startsWith("SHOW VECTOR INDEXES") -> stubResult().also { result ->
-                        every { result.list() } returns listOf(online)
+
+                    q.startsWith("SHOW VECTOR INDEXES") -> {
+                        stubResult().also { result ->
+                            every { result.list() } returns listOf(online)
+                        }
                     }
-                    else -> stubResult()
+
+                    else -> {
+                        stubResult()
+                    }
                 }
             }
             every { tx.run(any<String>()) } answers {

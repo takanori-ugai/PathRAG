@@ -133,9 +133,16 @@ class OperateTest {
             val relationships = FakeVectorStorage("relationships", emptyList())
             val chunks = FakeKVStorage("chunks", mapOf("doc" to mapOf("content" to content)))
             val config = mapOf("fixed_high_level_keywords" to listOf("theme"), "fixed_low_level_keywords" to listOf("A"))
+
             suspend fun query(param: QueryParam): String =
                 kgQuery(
-                    "original question", graph, entities, relationships, chunks, param, config,
+                    "original question",
+                    graph,
+                    entities,
+                    relationships,
+                    chunks,
+                    param,
+                    config,
                     { user, system, _, keywords, _, _, _ ->
                         assertFalse(keywords)
                         assertEquals("original question", user)
@@ -157,11 +164,16 @@ class OperateTest {
     fun noGraphEvidenceSkipsPromptAndAnswerGeneration() =
         runBlocking {
             val config = mapOf("fixed_high_level_keywords" to listOf("theme"), "fixed_low_level_keywords" to listOf("A"))
+
             suspend fun query(param: QueryParam): String =
                 kgQuery(
-                    "unrelated", FakeGraphStorage(),
+                    "unrelated",
+                    FakeGraphStorage(),
                     FakeVectorStorage("entities", listOf(mapOf("entity_name" to "stale"))),
-                    FakeVectorStorage("relationships", emptyList()), FakeKVStorage("chunks", emptyMap()), param, config,
+                    FakeVectorStorage("relationships", emptyList()),
+                    FakeKVStorage("chunks", emptyMap()),
+                    param,
+                    config,
                     { _, _, _, _, _, _, _ -> error("Empty graph context should not trigger the LLM") },
                 )
             assertTrue(RagasContextExtractor.extractContexts(query(QueryParam(onlyNeedContext = true))).isEmpty())
@@ -180,21 +192,32 @@ class OperateTest {
             graph.upsertEdge("E", "F", mapOf("description" to "excluded", "source_id" to "ef", "weight" to 100))
             graph.upsertEdge("A", "B", mapOf("description" to "second", "source_id" to "ab", "weight" to 1))
             graph.upsertEdge("C", "D", mapOf("description" to "first", "source_id" to "cd", "weight" to 2))
-            val relationships = FakeVectorStorage(
-                "rels",
-                listOf("E" to "F", "A" to "B", "C" to "D").map { (src, tgt) -> mapOf("src_id" to src, "tgt_id" to tgt) },
-            )
-            val chunks = FakeKVStorage(
-                "chunks",
-                mapOf("ab" to mapOf("content" to "Source A"), "cd" to mapOf("content" to "Source C"), "ef" to mapOf("content" to "Source E")),
-            )
+            val relationships =
+                FakeVectorStorage(
+                    "rels",
+                    listOf("E" to "F", "A" to "B", "C" to "D").map { (src, tgt) -> mapOf("src_id" to src, "tgt_id" to tgt) },
+                )
+            val chunks =
+                FakeKVStorage(
+                    "chunks",
+                    mapOf(
+                        "ab" to mapOf("content" to "Source A"),
+                        "cd" to mapOf("content" to "Source C"),
+                        "ef" to mapOf("content" to "Source E"),
+                    ),
+                )
             val budget = Tokenizer.encode("first").size + Tokenizer.encode("second").size
-            val context = kgQuery(
-                "question", graph, FakeVectorStorage("entities", emptyList()), relationships, chunks,
-                QueryParam(mode = "global", onlyNeedContext = true, maxTokenForGlobalContext = budget),
-                mapOf("fixed_high_level_keywords" to listOf("relationships")),
-                { _, _, _, _, _, _, _ -> error("Fixed global keywords are sufficient") },
-            )
+            val context =
+                kgQuery(
+                    "question",
+                    graph,
+                    FakeVectorStorage("entities", emptyList()),
+                    relationships,
+                    chunks,
+                    QueryParam(mode = "global", onlyNeedContext = true, maxTokenForGlobalContext = budget),
+                    mapOf("fixed_high_level_keywords" to listOf("relationships")),
+                    { _, _, _, _, _, _, _ -> error("Fixed global keywords are sufficient") },
+                )
             assertTrue(context.indexOf("0,C,D,first,,2,4") in 0 until context.indexOf("1,A,B,second,,1,4"))
             assertTrue(context.indexOf("Source C") in 0 until context.indexOf("Source A"))
             assertFalse("Source E" in context)
@@ -208,15 +231,22 @@ class OperateTest {
             graph.upsertNode("B", mapOf("entity_type" to "THING", "description" to "beta"))
             graph.upsertEdge("A", "B", mapOf("keywords" to "link"))
             val entities = FakeVectorStorage("entities", listOf(mapOf("entity_name" to "A"), mapOf("entity_name" to "B")))
-            val expected = "The entity A is a THING with the description(alpha)through edge(link) to connect to A and B." +
-                "The entity B is a THING with the description(beta)"
+            val expected =
+                "The entity A is a THING with the description(alpha)through edge(link) to connect to A and B." +
+                    "The entity B is a THING with the description(beta)"
             val budget = Tokenizer.encode(expected).size
-            suspend fun context(limit: Int): String = kgQuery(
-                "question", graph, entities, FakeVectorStorage("rels", emptyList()), FakeKVStorage("chunks", emptyMap()),
-                QueryParam(mode = "local", onlyNeedContext = true, maxTokenForLocalContext = limit),
-                mapOf("fixed_low_level_keywords" to listOf("entities")),
-                { _, _, _, _, _, _, _ -> error("Fixed local keywords are sufficient") },
-            )
+
+            suspend fun context(limit: Int): String =
+                kgQuery(
+                    "question",
+                    graph,
+                    entities,
+                    FakeVectorStorage("rels", emptyList()),
+                    FakeKVStorage("chunks", emptyMap()),
+                    QueryParam(mode = "local", onlyNeedContext = true, maxTokenForLocalContext = limit),
+                    mapOf("fixed_low_level_keywords" to listOf("entities")),
+                    { _, _, _, _, _, _, _ -> error("Fixed local keywords are sufficient") },
+                )
             assertTrue(expected in context(budget))
             assertFalse(expected in context(budget - 1))
         }
@@ -226,15 +256,20 @@ class OperateTest {
         runBlocking {
             val entities = FakeVectorStorage("entities", emptyList())
             val relations = FakeVectorStorage("relationships", emptyList())
-            val context = kgQuery(
-                "question", FakeGraphStorage(), entities, relations, FakeKVStorage("chunks", emptyMap()),
-                QueryParam(onlyNeedContext = true),
-                mapOf("fixed_low_level_keywords" to listOf("fixed entity")),
-                { _, _, _, keywordExtraction, _, _, _ ->
-                    assertTrue(keywordExtraction)
-                    """{"low_level_keywords":["unused"],"high_level_keywords":[" ", " extracted concept "]}"""
-                },
-            )
+            val context =
+                kgQuery(
+                    "question",
+                    FakeGraphStorage(),
+                    entities,
+                    relations,
+                    FakeKVStorage("chunks", emptyMap()),
+                    QueryParam(onlyNeedContext = true),
+                    mapOf("fixed_low_level_keywords" to listOf("fixed entity")),
+                    { _, _, _, keywordExtraction, _, _, _ ->
+                        assertTrue(keywordExtraction)
+                        """{"low_level_keywords":["unused"],"high_level_keywords":[" ", " extracted concept "]}"""
+                    },
+                )
             assertEquals("fixed entity", entities.lastQuery)
             assertEquals("extracted concept", relations.lastQuery)
             assertTrue(context.contains("Sources"))
@@ -249,15 +284,22 @@ class OperateTest {
             graph.upsertEdge("B", "X", mapOf("keywords" to "second leg"))
             graph.upsertEdge("X", "C", mapOf("keywords" to "third leg"))
             val entities = FakeVectorStorage("entities", listOf("A", "B", "C").map { mapOf("entity_name" to it) })
-            val context = kgQuery(
-                "question", graph, entities, FakeVectorStorage("rels", emptyList()), FakeKVStorage("chunks", emptyMap()),
-                QueryParam(mode = "local", onlyNeedContext = true),
-                mapOf("fixed_low_level_keywords" to listOf("entities")),
-                { _, _, _, _, _, _, _ -> error("Fixed local keywords are sufficient") },
+            val context =
+                kgQuery(
+                    "question",
+                    graph,
+                    entities,
+                    FakeVectorStorage("rels", emptyList()),
+                    FakeKVStorage("chunks", emptyMap()),
+                    QueryParam(mode = "local", onlyNeedContext = true),
+                    mapOf("fixed_low_level_keywords" to listOf("entities")),
+                    { _, _, _, _, _, _, _ -> error("Fixed local keywords are sufficient") },
+                )
+            assertTrue(
+                context.lineSequence().any { line ->
+                    listOf("first leg", "second leg", "third leg").all { it in line }
+                },
             )
-            assertTrue(context.lineSequence().any { line ->
-                listOf("first leg", "second leg", "third leg").all { it in line }
-            })
         }
 
     @Test
@@ -286,11 +328,12 @@ class OperateTest {
             val vectors = FakeVectorStorage("vectors", emptyList())
             val llm: suspend (String, String?, List<Map<String, String>>, Boolean, Boolean, Int?, Any?) -> String =
                 { prompt, _, _, _, _, _, _ ->
-                    val description = when {
-                        "document one" in prompt -> "First &amp; second"
-                        "document two" in prompt -> "Another detail"
-                        else -> "First &amp; second"
-                    }
+                    val description =
+                        when {
+                            "document one" in prompt -> "First &amp; second"
+                            "document two" in prompt -> "Another detail"
+                            else -> "First &amp; second"
+                        }
                     """
                     {"entities":[false,{"entity_name":"A&amp;B","entity_type":" person ","description":"$description"}],
                      "relationships":[{"src_id":"A&B","tgt_id":"C","description":"$description","weight":"2.5"},
@@ -348,10 +391,11 @@ class OperateTest {
                     listOf(mapOf("entity_name" to "NODE", "content" to "desc", "full_doc_id" to "doc1")),
                 )
             val relationshipsVdb = FakeVectorStorage("rels", emptyList())
-            val kv = FakeKVStorage(
-                "chunks",
-                mapOf("doc1" to mapOf("content" to "Document content"), "doc2" to mapOf("content" to "Second chunk")),
-            )
+            val kv =
+                FakeKVStorage(
+                    "chunks",
+                    mapOf("doc1" to mapOf("content" to "Document content"), "doc2" to mapOf("content" to "Second chunk")),
+                )
 
             val context =
                 kgQuery(
@@ -379,18 +423,23 @@ class OperateTest {
             graph.upsertEdge("A", "B", mapOf("description" to "Global edge", "source_id" to "shared<SEP>global"))
             val entities = FakeVectorStorage("entities", listOf(mapOf("entity_name" to "A")))
             val relationships = FakeVectorStorage("rels", listOf(mapOf("src_id" to "A", "tgt_id" to "B")))
-            val chunks = FakeKVStorage(
-                "chunks",
-                mapOf(
-                    "shared" to mapOf("content" to "Shared source"),
-                    "local" to mapOf("content" to "Local source"),
-                    "global" to mapOf("content" to "Global source"),
-                ),
-            )
+            val chunks =
+                FakeKVStorage(
+                    "chunks",
+                    mapOf(
+                        "shared" to mapOf("content" to "Shared source"),
+                        "local" to mapOf("content" to "Local source"),
+                        "global" to mapOf("content" to "Global source"),
+                    ),
+                )
 
             suspend fun prompt(budget: Int): String =
                 kgQuery(
-                    "question", graph, entities, relationships, chunks,
+                    "question",
+                    graph,
+                    entities,
+                    relationships,
+                    chunks,
                     QueryParam(onlyNeedPrompt = true, maxTokenForGlobalContext = budget),
                     emptyMap(),
                     { _, _, _, keywordExtraction, _, _, _ ->

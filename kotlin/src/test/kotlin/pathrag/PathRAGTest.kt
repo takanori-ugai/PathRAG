@@ -36,16 +36,17 @@ class PathRAGTest {
                     """{"entities":[{"entity_name":"A","description":"First"},{"entity_name":"B","description":"Second"}],
                         "relationships":[{"src_id":"A","tgt_id":"B","description":"Stored relation","keywords":"link","weight":2}]}"""
                 }
-            fun openRag(
-                model: suspend (String, String?, List<Map<String, String>>, Boolean, Boolean, Int?, Any?) -> String,
-            ) = PathRAG(
-                workingDir = testDirectory.path,
-                highLevelKeywords = listOf("link"),
-                lowLevelKeywords = listOf("A"),
-                extraConfig = pathrag.base.ExtraConfig(
-                    additional = mapOf("llm_model_func" to model, "entity_extract_max_gleaning" to 0),
-                ),
-            )
+
+            fun openRag(model: suspend (String, String?, List<Map<String, String>>, Boolean, Boolean, Int?, Any?) -> String) =
+                PathRAG(
+                    workingDir = testDirectory.path,
+                    highLevelKeywords = listOf("link"),
+                    lowLevelKeywords = listOf("A"),
+                    extraConfig =
+                        pathrag.base.ExtraConfig(
+                            additional = mapOf("llm_model_func" to model, "entity_extract_max_gleaning" to 0),
+                        ),
+                )
 
             val document = "Persist this source text."
             openRag(extraction).use { it.ainsert(document) }
@@ -136,7 +137,13 @@ class PathRAGTest {
                 assertTrue(graph.hasNode("NODEA"))
                 assertTrue(graph.hasEdge("NODEA", "NODEB"))
                 assertEquals(graph.getNode("NODEA")?.get("source_id"), graph.getEdge("NODEA", "NODEB")?.get("source_id"))
-                assertTrue(graph.getNode("NODEA")?.get("source_id").toString().startsWith("chunk-"))
+                assertTrue(
+                    graph
+                        .getNode("NODEA")
+                        ?.get("source_id")
+                        .toString()
+                        .startsWith("chunk-"),
+                )
                 assertTrue(graph.hasNode("NODEB"))
                 val context = rag.aquery("What does the graph say?", QueryParam(onlyNeedContext = true))
                 assertTrue(context.contains("NODEA,NODEB,related,k"))

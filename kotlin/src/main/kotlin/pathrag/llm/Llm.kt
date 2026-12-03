@@ -39,25 +39,27 @@ private const val DEFAULT_SYSTEM_PROMPT = "You are a helpful assistant."
 
 private val chatModels = ConcurrentHashMap<String, ChatModel>()
 private val embeddingModels = ConcurrentHashMap<String, EmbeddingModel>()
+
 private fun chatRequest(
     prompt: String,
     systemPrompt: String?,
     historyMessages: List<Map<String, String>>,
 ): ChatRequest.Builder {
-    val messages = buildList<ChatMessage> {
-        add(SystemMessage.from(systemPrompt?.takeIf { it.isNotBlank() } ?: DEFAULT_SYSTEM_PROMPT))
-        for (message in historyMessages) {
-            val content = message["content"] ?: continue
-            add(
-                when (message["role"]) {
-                    "assistant" -> AiMessage.from(content)
-                    "system" -> SystemMessage.from(content)
-                    else -> UserMessage.from(content)
-                },
-            )
+    val messages =
+        buildList<ChatMessage> {
+            add(SystemMessage.from(systemPrompt?.takeIf { it.isNotBlank() } ?: DEFAULT_SYSTEM_PROMPT))
+            for (message in historyMessages) {
+                val content = message["content"] ?: continue
+                add(
+                    when (message["role"]) {
+                        "assistant" -> AiMessage.from(content)
+                        "system" -> SystemMessage.from(content)
+                        else -> UserMessage.from(content)
+                    },
+                )
+            }
+            add(UserMessage.from(prompt))
         }
-        add(UserMessage.from(prompt))
-    }
     return ChatRequest.builder().messages(messages)
 }
 
@@ -96,7 +98,12 @@ suspend fun openAiComplete(
         logger.warn { "OPENAI_API_KEY not set. Falling back to stubbed response." }
         delay(50)
         return if (keywordExtraction) {
-            val query = prompt.substringAfterLast("Query: ").lineSequence().first().ifBlank { prompt }
+            val query =
+                prompt
+                    .substringAfterLast("Query: ")
+                    .lineSequence()
+                    .first()
+                    .ifBlank { prompt }
             JsonObject(
                 mapOf(
                     "high_level_keywords" to JsonArray(listOf(JsonPrimitive(query))),

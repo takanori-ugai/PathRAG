@@ -99,20 +99,22 @@ class InMemoryStorageTest {
     @Test
     fun node2vecTrainsFromWeightedGraphAndKeepsNodeOrder() =
         runBlocking {
-            val graph = NetworkXStorage(
-                "node2vec",
-                mapOf(
-                    "node2vec_dim" to 2,
-                    "node2vec_params" to mapOf(
-                        "dimensions" to 8,
-                        "num_walks" to 4,
-                        "walk_length" to 12,
-                        "random_seed" to 3,
-                        "interpolate_walk_lengths_by_node_degree" to false,
+            val graph =
+                NetworkXStorage(
+                    "node2vec",
+                    mapOf(
+                        "node2vec_dim" to 2,
+                        "node2vec_params" to
+                            mapOf(
+                                "dimensions" to 8,
+                                "num_walks" to 4,
+                                "walk_length" to 12,
+                                "random_seed" to 3,
+                                "interpolate_walk_lengths_by_node_degree" to false,
+                            ),
                     ),
-                ),
-                embeddingFunc = null,
-            )
+                    embeddingFunc = null,
+                )
             assertTrue(graph.embedNodes("node2vec").first.isEmpty())
             for (node in listOf("C", "isolated", "B", "A")) graph.upsertNode(node, emptyMap())
             graph.upsertEdge("A", "B", mapOf("weight" to 1.0))

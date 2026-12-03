@@ -356,6 +356,9 @@ class ResponseCache(
                             .replace("{original_prompt}", prompt)
                             .replace("{cached_prompt}", best.prompt)
                     }
+
+                // Provider callbacks can throw different exceptions. Any failed verification is a cache miss.
+                @Suppress("TooGenericExceptionCaught")
                 val llmScore =
                     try {
                         llmFunc(promptCheck, null, emptyList(), false, false, 32, null).trim().toDoubleOrNull()
