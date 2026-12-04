@@ -62,6 +62,7 @@ dependencies {
     implementation("io.github.oshai:kotlin-logging-jvm:8.0.7")
     implementation("com.auth0:java-jwt:4.6.2")
     implementation("org.apache.commons:commons-csv:1.14.1")
+    implementation("org.jsoup:jsoup:1.22.2")
 
     // Koin for Ktor
     implementation("io.insert-koin:koin-ktor:$koinVersion")

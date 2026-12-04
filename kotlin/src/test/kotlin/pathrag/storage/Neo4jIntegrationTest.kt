@@ -16,10 +16,13 @@ import org.neo4j.driver.TransactionCallback
 import org.neo4j.driver.TransactionContext
 import org.neo4j.driver.Value
 import org.neo4j.driver.Values
+import org.neo4j.driver.types.Node
 import pathrag.PathRAG
+import pathrag.utils.EmbeddingFunc
 import java.util.function.Function
 import kotlin.test.AfterTest
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 class Neo4jIntegrationTest {
@@ -52,10 +55,46 @@ class Neo4jIntegrationTest {
                     every { list<Any?>(any<Function<Record, Any?>>()) } returns emptyList()
                 }
 
+            fun candidate(
+                content: String,
+                embedding: List<Double>,
+            ): Record {
+                val node = mockk<Node>()
+                every { node.asMap(any<Function<Value, Any?>>()) } returns mapOf("content" to content, "embedding" to embedding)
+                return mockk<Record>().also { every { it["node"].asNode() } returns node }
+            }
+
+            val indexCandidates =
+                listOf(
+                    candidate("partial", listOf(1.0, 1.0)),
+                    candidate("unrelated", listOf(0.0, 1.0)),
+                    candidate("best", listOf(1.0, 0.0)),
+                )
+            val online = mockk<Record>().also { every { it.get("state") } returns Values.value("ONLINE") }
+
             every { tx.run(any<String>(), any<Value>()) } answers {
                 val q = firstArg<String>()
                 queries.add(q)
-                stubResult()
+                when {
+                    "db.index.vector.queryNodes" in q -> {
+                        stubResult().also { result ->
+                            every { result.list<Any?>(any<Function<Record, Any?>>()) } answers {
+                                val convert = firstArg<Function<Record, Any?>>()
+                                indexCandidates.map(convert::apply)
+                            }
+                        }
+                    }
+
+                    q.startsWith("SHOW VECTOR INDEXES") -> {
+                        stubResult().also { result ->
+                            every { result.list() } returns listOf(online)
+                        }
+                    }
+
+                    else -> {
+                        stubResult()
+                    }
+                }
             }
             every { tx.run(any<String>()) } answers {
                 val q = firstArg<String>()
@@ -91,6 +130,14 @@ class Neo4jIntegrationTest {
             rag.aupsertEdge("Alpha", "Beta", "link", "k", 1.0, "src")
             rag.dropGraph()
             rag.close()
+
+            Neo4jVectorStorage(
+                "rerank",
+                mapOf("neo4j_uri" to "bolt://mock", "neo4j_user" to "user", "neo4j_password" to "pass"),
+                EmbeddingFunc(2, 16, { inputs -> inputs.map { doubleArrayOf(1.0, 0.0) } }),
+            ).use { vectors ->
+                assertEquals(listOf("best", "partial"), vectors.query("query", 3).map { it["content"] })
+            }
 
             val hasNamespaceQuery = queries.any { it.contains("chunk_entity_relation") }
             val hasMerge = queries.any { it.startsWith("MERGE") || it.contains("MERGE (") }
