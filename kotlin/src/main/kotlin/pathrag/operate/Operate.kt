@@ -346,14 +346,17 @@ internal suspend fun extractAndIndexEntities(
                 .filter { it.isNotBlank() }
                 .toSet()
                 .joinToString(Prompts.GRAPH_FIELD_SEP)
-        knowledgeGraphInst.upsertNode(
-            nodeId,
+        val placeholder =
             mapOf(
                 "source_id" to sourceId,
                 "description" to description,
                 "entity_type" to "UNKNOWN",
-            ),
-        )
+            )
+        if (knowledgeGraphInst is NetworkXStorage) {
+            knowledgeGraphInst.mergeNode(nodeId) { current -> if (current == null) placeholder else emptyMap() }
+        } else {
+            knowledgeGraphInst.upsertNode(nodeId, placeholder)
+        }
     }
 
     val allRelationshipsData =
@@ -415,40 +418,46 @@ private suspend fun mergeNodesThenUpsert(
     llm: LlmFunc,
     language: String,
 ): Map<String, String> {
-    val alreadyNode = knowledgeGraphInst.getNode(entityName)
-    val previousType = alreadyNode?.get("entity_type")?.toString()
-    val previousDescription = alreadyNode?.get("description")?.toString().orEmpty()
-    val previousSources = splitBySep(alreadyNode?.get("source_id")?.toString().orEmpty(), Prompts.GRAPH_FIELD_SEP)
-    val existingSources = previousSources.toSet()
-    val newNodes = nodesData.filterNot { it["source_id"] in existingSources && previousType != "UNKNOWN" }
-    val entityType =
-        (newNodes.mapNotNull { it["entity_type"] } + listOfNotNull(previousType))
-            .groupingBy { it }
-            .eachCount()
-            .maxByOrNull { it.value }
-            ?.key
-            ?: "UNKNOWN"
-    val description =
-        mergeDescriptions(
-            entityName,
-            newNodes.mapNotNull { it["description"] },
-            previousDescription,
-            globalConfig,
-            llm,
-            language,
-        )
-    val sourceId =
-        (previousSources + nodesData.mapNotNull { it["source_id"] })
-            .distinct()
-            .joinToString(Prompts.GRAPH_FIELD_SEP)
+    suspend fun merge(alreadyNode: Map<String, Any?>?): Map<String, String> {
+        val previousType = alreadyNode?.get("entity_type")?.toString()
+        val previousDescription = alreadyNode?.get("description")?.toString().orEmpty()
+        val previousSources = splitBySep(alreadyNode?.get("source_id")?.toString().orEmpty(), Prompts.GRAPH_FIELD_SEP)
+        val existingSources = previousSources.toSet()
+        val newNodes = nodesData.filterNot { it["source_id"] in existingSources && previousType != "UNKNOWN" }
+        val entityType =
+            (newNodes.mapNotNull { it["entity_type"] } + listOfNotNull(previousType))
+                .groupingBy { it }
+                .eachCount()
+                .maxByOrNull { it.value }
+                ?.key
+                ?: "UNKNOWN"
+        val description =
+            mergeDescriptions(
+                entityName,
+                newNodes.mapNotNull { it["description"] },
+                previousDescription,
+                globalConfig,
+                llm,
+                language,
+            )
+        val sourceId =
+            (previousSources + nodesData.mapNotNull { it["source_id"] })
+                .distinct()
+                .joinToString(Prompts.GRAPH_FIELD_SEP)
 
-    val nodeData =
-        mapOf(
+        return mapOf(
             "entity_type" to entityType,
             "description" to description,
             "source_id" to sourceId,
         )
-    knowledgeGraphInst.upsertNode(entityName, nodeData)
+    }
+
+    val nodeData =
+        if (knowledgeGraphInst is NetworkXStorage) {
+            knowledgeGraphInst.mergeNode(entityName, ::merge)
+        } else {
+            merge(knowledgeGraphInst.getNode(entityName)).also { knowledgeGraphInst.upsertNode(entityName, it) }
+        }
     return nodeData + mapOf("entity_name" to entityName)
 }
 

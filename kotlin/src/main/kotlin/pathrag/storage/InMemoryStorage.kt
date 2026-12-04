@@ -479,22 +479,44 @@ class NetworkXStorage(
         }
     }
 
+    internal suspend fun <V> mergeNode(
+        nodeId: String,
+        merge: suspend (Map<String, Any?>?) -> Map<String, V>,
+    ): Map<String, V> =
+        mergeRecord(
+            read = { it.nodes[nodeId] },
+            write = { state, data -> state.copy(nodes = state.nodes + (nodeId to data)) },
+            merge = merge,
+        )
+
     internal suspend fun mergeEdge(
         sourceNodeId: String,
         targetNodeId: String,
         merge: suspend (Map<String, Any?>?) -> Map<String, Any?>,
     ): Map<String, Any?> {
         val key = sourceNodeId to targetNodeId
+        return mergeRecord(
+            read = { it.edges[key] },
+            write = { state, data -> state.copy(edges = state.edges + (key to data)) },
+            merge = { previous -> previous.orEmpty() + merge(previous) },
+        )
+    }
+
+    private suspend fun <V> mergeRecord(
+        read: (GraphState) -> Map<String, Any?>?,
+        write: (GraphState, Map<String, Any?>) -> GraphState,
+        merge: suspend (Map<String, Any?>?) -> Map<String, V>,
+    ): Map<String, V> {
         snapshot.update { it }
         while (true) {
-            val previous = edges[key]
-            val merged = previous.orEmpty() + merge(previous)
+            val previous = read(snapshot.value)
+            val merged = merge(previous)
             var committed = false
             snapshot.update { state ->
-                // The merge can call the LLM. Retry if another writer changed the edge while the lock was released.
-                if (state.edges[key] == previous) {
+                // The merge can call the LLM. Retry if another writer changed the record while the lock was released.
+                if (read(state) == previous) {
                     committed = true
-                    state.copy(edges = state.edges + (key to merged))
+                    write(state, previous.orEmpty() + merged)
                 } else {
                     state
                 }

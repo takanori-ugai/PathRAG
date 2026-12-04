@@ -21,8 +21,10 @@ import pathrag.operate.chunkingByTokenSize
 import pathrag.operate.extractEntities
 import pathrag.operate.kgQuery
 import pathrag.prompt.Prompts
+import pathrag.storage.NetworkXStorage
 import pathrag.utils.ResponseCache
 import pathrag.utils.Tokenizer
+import kotlin.io.path.createTempDirectory
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -429,6 +431,58 @@ class OperateTest {
             val error = assertFailsWith<IllegalStateException> { extractEntities(chunks, graph, vectors, vectors, config) }
             assertTrue("two" in error.message.orEmpty())
             assertEquals(listOf("A"), graph.nodes())
+        }
+
+    @Test
+    fun concurrentEntityExtractionsKeepSourcesAndDescriptions() =
+        runBlocking {
+            val directory = createTempDirectory("pathrag-entity-merge").toFile()
+            try {
+                val config = mapOf("working_dir" to directory.path)
+                val first = NetworkXStorage("graph", config, null)
+                val second = NetworkXStorage("graph", config, null)
+                val vectors = FakeVectorStorage("vectors", emptyList())
+                val summaryStarted = CompletableDeferred<Unit>()
+                val resumeSummary = CompletableDeferred<Unit>()
+
+                suspend fun extract(
+                    storage: NetworkXStorage,
+                    source: String,
+                ) {
+                    val llm: suspend (String, String?, List<Map<String, String>>, Boolean, Boolean, Int?, Any?) -> String =
+                        { prompt, _, _, _, _, _, _ ->
+                            if (prompt.startsWith("You are a helpful assistant responsible for generating a comprehensive summary")) {
+                                if (source == "first") {
+                                    summaryStarted.complete(Unit)
+                                    resumeSummary.await()
+                                }
+                                Prompts.FAIL_RESPONSE
+                            } else {
+                                """{"entities":[{"entity_name":"A","entity_type":"PERSON","description":"$source evidence"}]}"""
+                            }
+                        }
+                    extractEntities(
+                        mapOf(source to mapOf("content" to "$source document")),
+                        storage,
+                        vectors,
+                        vectors,
+                        mapOf("llm_model_func" to llm, "entity_extract_max_gleaning" to 0, "entity_summary_to_max_tokens" to 1),
+                    )
+                }
+
+                withTimeout(10_000) {
+                    val pending = async { extract(first, "first") }
+                    summaryStarted.await()
+                    extract(second, "second")
+                    resumeSummary.complete(Unit)
+                    pending.await()
+                }
+                val stored = assertNotNull(NetworkXStorage("graph", config, null).getNode("A"))
+                assertEquals("second<SEP>first", stored["source_id"])
+                assertEquals("first evidence<SEP>second evidence", stored["description"])
+            } finally {
+                directory.deleteRecursively()
+            }
         }
 
     @Test
