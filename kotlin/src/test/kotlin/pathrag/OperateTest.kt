@@ -3,8 +3,10 @@ package pathrag
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -336,6 +338,31 @@ class OperateTest {
         }
 
     @Test
+    fun denseLocalPathsKeepOnlyTheHighestRankedDirectedPaths() =
+        runBlocking {
+            val graph = FakeGraphStorage()
+            val ids = listOf("A", "B", "C", "D", "E", "F")
+            val directedLinks = ids.flatMap { source -> ids.filter { it != source }.map { target -> source to target } }
+            for (id in ids) graph.upsertNode(id, emptyMap())
+            for ((source, target) in directedLinks) {
+                graph.upsertEdge(source, target, mapOf("keywords" to "$source-to-$target"))
+            }
+            val context =
+                kgQuery(
+                    "question",
+                    graph,
+                    FakeVectorStorage("entities", ids.map { mapOf("entity_name" to it) }),
+                    FakeVectorStorage("rels", emptyList()),
+                    FakeKVStorage("chunks", emptyMap()),
+                    QueryParam(mode = "local", onlyNeedContext = true, maxTokenForLocalContext = 8_000),
+                    mapOf("fixed_low_level_keywords" to listOf("entities")),
+                    { _, _, _, _, _, _, _ -> error("Context uses fixed keywords") },
+                )
+            val links = Regex("[A-F]-to-[A-F]").findAll(context).map { it.value }.toList()
+            assertEquals(directedLinks.take(15).asReversed().map { (source, target) -> "$source-to-$target" }, links)
+        }
+
+    @Test
     fun graphReadReturnsPythonFieldsAndDirectedEdgeValues() =
         runBlocking {
             val graph = FakeGraphStorage()
@@ -419,6 +446,33 @@ class OperateTest {
             val edge = assertNotNull(graph.getEdge("A", "B"))
             assertEquals(8.0, edge["weight"])
             assertEquals("gleaned<SEP>initial", edge["keywords"])
+        }
+
+    @Test
+    fun failedContinuationKeepsInitialExtractionAndSuccessfulSiblings() =
+        runBlocking {
+            val graph = FakeGraphStorage()
+            val vectors = FakeVectorStorage("vectors", emptyList())
+            val llm: suspend (String, String?, List<Map<String, String>>, Boolean, Boolean, Int?, Any?) -> String =
+                { prompt, _, history, _, _, _, _ ->
+                    when {
+                        prompt == Prompts.ENTITY_CONTINUE_JSON -> {
+                            check("first chunk" !in history.first().getValue("content")) { "Continuation unavailable" }
+                            """{"entities":[{"entity_name":"C"}]}"""
+                        }
+
+                        "first chunk" in prompt -> {
+                            """{"entities":[{"entity_name":"A"}]}"""
+                        }
+
+                        else -> {
+                            """{"entities":[{"entity_name":"B"}]}"""
+                        }
+                    }
+                }
+            val chunks = mapOf("one" to mapOf("content" to "first chunk"), "two" to mapOf("content" to "second chunk"))
+            extractEntities(chunks, graph, vectors, vectors, mapOf("llm_model_func" to llm))
+            assertEquals(setOf("A", "B", "C"), graph.nodes().toSet())
         }
 
     @Test
@@ -679,7 +733,12 @@ class OperateTest {
                         hashingKv = cache,
                     )
                 }
-            answerStarted.await()
+            withTimeout(5_000) {
+                select {
+                    answerStarted.onAwait { }
+                    inFlight.onAwait { error("Query returned before answer generation: $it") }
+                }
+            }
             cache.clear()
             allowAnswer.complete(Unit)
             assertEquals("old answer", inFlight.await())

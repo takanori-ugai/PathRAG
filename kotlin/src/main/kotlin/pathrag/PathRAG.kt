@@ -1,12 +1,15 @@
 package pathrag
 
 import io.github.oshai.kotlinlogging.KotlinLogging
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import pathrag.base.AddonParams
 import pathrag.base.BaseGraphStorage
 import pathrag.base.BaseKVStorage
@@ -263,13 +266,26 @@ class PathRAG(
             encode = { Json.encodeToString(it) },
             decode = { Json.decodeFromString(it) },
         )
+
+    @Serializable
+    private data class GraphRestoreState(
+        val pending: List<Int>? = null,
+    )
+
     private val pendingGraphRestore =
-        FileSnapshot<List<Int>>(
+        FileSnapshot<GraphRestoreState>(
             globalConfig(),
             "pending-graph-restore.json",
-            emptyList(),
+            GraphRestoreState(),
             encode = { Json.encodeToString(it) },
-            decode = { Json.decodeFromString(it) },
+            decode = { raw ->
+                if (Json.parseToJsonElement(raw) is JsonArray) {
+                    // The old empty list represented both completion and a graph drop.
+                    GraphRestoreState(Json.decodeFromString<List<Int>>(raw).ifEmpty { null })
+                } else {
+                    Json.decodeFromString(raw)
+                }
+            },
         )
     private val chunkEntityRelationGraph: BaseGraphStorage = createGraphStorage("chunk_entity_relation")
     private val entitiesVdb: BaseVectorStorage = createVectorStorage("entities_vdb")
@@ -316,13 +332,13 @@ class PathRAG(
     internal suspend fun graphRestoreDocuments(documentIds: List<Int>): List<Int> {
         val graphIsEmpty = chunkEntityRelationGraph.nodes().isEmpty()
         pendingGraphRestore.update { pending ->
-            if (pending.isEmpty() && graphIsEmpty) documentIds else pending
+            if (pending.pending == null && graphIsEmpty) GraphRestoreState(documentIds) else pending
         }
-        return pendingGraphRestore.value
+        return pendingGraphRestore.value.pending.orEmpty()
     }
 
     internal suspend fun markGraphRestoreComplete(documentId: Int) {
-        pendingGraphRestore.update { it - documentId }
+        pendingGraphRestore.update { state -> state.copy(pending = state.pending?.minus(documentId)) }
     }
 
     private suspend fun insertDocuments(
@@ -455,11 +471,20 @@ class PathRAG(
             suspend fun resolveSource(source: String): String? =
                 chunkIdsBySource[source] ?: source.takeIf { it.isNotBlank() && textChunks.getById(it) != null }
 
+            suspend fun resolveSources(source: String): String =
+                resolveSource(source)
+                    ?: source
+                        .split(Prompts.GRAPH_FIELD_SEP, ",")
+                        .mapNotNull { resolveSource(it.trim()) }
+                        .distinct()
+                        .joinToString(Prompts.GRAPH_FIELD_SEP)
+                        .ifBlank { "UNKNOWN" }
+
             val entityVectors = mutableMapOf<String, Map<String, Any?>>()
             for (entity in entities) {
                 val name = entity.entityName
                 val description = entity.description.ifBlank { "No description provided" }
-                val sourceId = resolveSource(entity.sourceId) ?: "UNKNOWN"
+                val sourceId = resolveSources(entity.sourceId)
                 val nodeData =
                     mapOf(
                         "entity_type" to entity.entityType.ifBlank { "UNKNOWN" },
@@ -475,14 +500,7 @@ class PathRAG(
             for (rel in relationships) {
                 val src = rel.srcId
                 val tgt = rel.tgtId
-                val sourceId =
-                    resolveSource(rel.sourceId)
-                        ?: rel.sourceId
-                            .split(Prompts.GRAPH_FIELD_SEP, ",")
-                            .mapNotNull { resolveSource(it.trim()) }
-                            .distinct()
-                            .joinToString(Prompts.GRAPH_FIELD_SEP)
-                            .ifBlank { "UNKNOWN" }
+                val sourceId = resolveSources(rel.sourceId)
                 for (endpoint in listOf(src, tgt).distinct()) {
                     if (!chunkEntityRelationGraph.hasNode(endpoint)) {
                         chunkEntityRelationGraph.upsertNode(
@@ -659,7 +677,7 @@ class PathRAG(
             relationshipsVdb.drop()
             chunksVdb.drop()
             pendingExtractions.update { emptyMap() }
-            pendingGraphRestore.update { emptyList() }
+            pendingGraphRestore.update { GraphRestoreState() }
         }
     }
 
@@ -774,7 +792,7 @@ class PathRAG(
             chunkEntityRelationGraph.drop()
             entitiesVdb.drop()
             relationshipsVdb.drop()
-            pendingGraphRestore.update { emptyList() }
+            pendingGraphRestore.update { GraphRestoreState() }
             logger.info { "Graph and associated entity/relationship vectors dropped." }
         }
     }
@@ -805,7 +823,7 @@ class PathRAG(
             runCatching { pendingExtractions.update { emptyMap() } }.onFailure { ex ->
                 logger.warn(ex) { "Failed to clear pending extraction" }
             }
-            runCatching { pendingGraphRestore.update { emptyList() } }.onFailure { ex ->
+            runCatching { pendingGraphRestore.update { GraphRestoreState() } }.onFailure { ex ->
                 logger.warn(ex) { "Failed to clear pending graph restore" }
             }
             logger.info { "All PathRAG storages dropped." }
@@ -814,12 +832,15 @@ class PathRAG(
 
     private suspend fun dropCorpus(drop: suspend () -> Unit) {
         documentInsertMutex.withLock {
-            llmResponseCache?.clear()
-            try {
-                drop()
-            } finally {
-                // A query may have started while the storage namespaces were being dropped.
-                withContext(NonCancellable) { llmResponseCache?.clear() }
+            val before = runCatching { llmResponseCache?.clear() }.exceptionOrNull()
+            if (before is CancellationException) throw before
+            val dropFailure = runCatching { drop() }.exceptionOrNull()
+            // A query may have started while the storage namespaces were being dropped.
+            val after = withContext(NonCancellable) { runCatching { llmResponseCache?.clear() }.exceptionOrNull() }
+            val failure = dropFailure ?: before ?: after
+            if (failure != null) {
+                listOfNotNull(before, after).filter { it !== failure }.forEach(failure::addSuppressed)
+                throw failure
             }
         }
     }

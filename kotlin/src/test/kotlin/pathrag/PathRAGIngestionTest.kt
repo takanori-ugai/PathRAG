@@ -10,6 +10,7 @@ import pathrag.utils.EmbeddingFunc
 import pathrag.utils.ResponseCache
 import pathrag.utils.computeArgsHash
 import pathrag.utils.computeMdHashId
+import java.io.IOException
 import kotlin.io.path.createTempDirectory
 import kotlin.test.AfterTest
 import kotlin.test.Test
@@ -183,6 +184,61 @@ class PathRAGIngestionTest {
                 assertEquals(listOf(2), rag.graphRestoreDocuments(listOf(1, 2)))
                 rag.markGraphRestoreComplete(2)
                 assertTrue(rag.graphRestoreDocuments(listOf(1, 2)).isEmpty())
+            }
+        }
+
+    @Test
+    fun completedEmptyGraphRestoreSurvivesRestartUntilGraphDrop() =
+        runBlocking {
+            fun open(): PathRAG =
+                PathRAG(workingDir = testDirectory.path, extraConfig = ExtraConfig(additional = mapOf("embedding_func" to embedding)))
+
+            open().use { rag ->
+                assertEquals(listOf(1), rag.graphRestoreDocuments(listOf(1)))
+                rag.markGraphRestoreComplete(1)
+            }
+            open().use { rag ->
+                assertTrue(rag.graph().nodes().isEmpty())
+                assertTrue(rag.graphRestoreDocuments(listOf(1)).isEmpty())
+                rag.adropGraph()
+            }
+            open().use { rag ->
+                assertEquals(listOf(1), rag.graphRestoreDocuments(listOf(1)))
+            }
+        }
+
+    @Test
+    fun customEntityRetainsAllItsChunkSources() =
+        runBlocking {
+            PathRAG(
+                workingDir = testDirectory.path,
+                extraConfig = ExtraConfig(additional = mapOf("embedding_func" to embedding)),
+            ).use { rag ->
+                val first = computeMdHashId("first", prefix = "chunk-")
+                val second = computeMdHashId("second", prefix = "chunk-")
+                rag.ainsertCustomKg(
+                    PathRAG.CustomKgPayload(
+                        chunks = listOf(PathRAG.CustomKgChunk("first"), PathRAG.CustomKgChunk("second")),
+                        entities = listOf(PathRAG.CustomKgEntityInput("ALICE", sourceId = "$first, $second")),
+                    ),
+                )
+                assertEquals("${first}${Prompts.GRAPH_FIELD_SEP}$second", rag.graph().getNode("ALICE")?.get("source_id"))
+            }
+        }
+
+    @Test
+    fun cacheDeletionFailureStillDropsCorpus() =
+        runBlocking {
+            PathRAG(
+                workingDir = testDirectory.path,
+                extraConfig = ExtraConfig(additional = mapOf("embedding_func" to embedding)),
+            ).use { rag ->
+                rag.graph().upsertNode("ALICE", emptyMap())
+                val cachePath = testDirectory.resolve("llm_cache.json")
+                assertTrue(cachePath.mkdir())
+                cachePath.resolve("entry").writeText("block cache directory deletion")
+                assertFailsWith<IOException> { rag.adropAll() }
+                assertTrue(rag.graph().nodes().isEmpty())
             }
         }
 

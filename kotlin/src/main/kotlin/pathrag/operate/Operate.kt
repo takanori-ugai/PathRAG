@@ -1,6 +1,7 @@
 package pathrag.operate
 
 import io.github.oshai.kotlinlogging.KotlinLogging
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -133,6 +134,7 @@ suspend fun extractEntities(
     return knowledgeGraphInst
 }
 
+@Suppress("TooGenericExceptionCaught")
 internal suspend fun extractAndIndexEntities(
     chunks: Map<String, Map<String, Any>>,
     knowledgeGraphInst: BaseGraphStorage,
@@ -212,7 +214,7 @@ internal suspend fun extractAndIndexEntities(
                             val history = mutableListOf<Map<String, String>>()
                             appendHistory(history, "user", prompt)
                             appendHistory(history, "assistant", response)
-                            if (entityExtractMaxGleaning > 0) {
+                            try {
                                 for (gleanIndex in 0 until entityExtractMaxGleaning) {
                                     val gleanResponse =
                                         llm(
@@ -248,6 +250,10 @@ internal suspend fun extractAndIndexEntities(
                                         ).trim().trim('"', '\'').lowercase()
                                     if (ifLoopResponse != "yes") break
                                 }
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                logger.warn(e) { "Optional extraction continuation failed for chunk $chunkId" }
                             }
 
                             payload
@@ -878,36 +884,42 @@ private suspend fun buildPathRelations(
     }
     if (adjacency.isEmpty()) return emptyList()
 
-    val pathsByPair = mutableMapOf<Pair<String, String>, MutableList<List<String>>>()
-
-    val targets = targetNodes.toSet()
-
-    fun visit(path: List<String>) {
-        val current = path.last()
-        val depth = path.lastIndex
-        if (depth > 0 && current in targets) {
-            pathsByPair.getOrPut(path.first() to current) { mutableListOf() }.add(path)
-        }
-        if (depth == 3) return
-        for (neighbor in adjacency[current].orEmpty()) {
-            if (neighbor !in path) visit(path + neighbor)
+    fun forEachPath(
+        source: String,
+        target: String,
+        visit: (List<String>) -> Unit,
+    ) {
+        if (source == target) return
+        val targetNeighbors = adjacency[target] ?: return
+        for (first in adjacency[source].orEmpty()) {
+            if (first == source) continue
+            if (first == target) {
+                visit(listOf(source, target))
+                continue
+            }
+            for (second in adjacency[first].orEmpty()) {
+                if (second == source || second == first) continue
+                if (second == target) {
+                    visit(listOf(source, first, target))
+                } else if (second in targetNeighbors) {
+                    visit(listOf(source, first, second, target))
+                }
+            }
         }
     }
 
-    targetNodes.forEach { visit(listOf(it)) }
-
-    fun bfsWeightedPaths(
+    fun scorePaths(
         source: String,
         target: String,
-        paths: List<List<String>>,
         threshold: Double,
         alpha: Double,
-    ): List<Pair<List<String>, Double>> {
-        if (paths.isEmpty()) return emptyList()
+        accept: (List<String>, Double) -> Unit,
+    ) {
+        // Scoring depends on the union of transitions for this ordered pair.
         val follow = mutableMapOf<String, MutableSet<String>>()
-        paths.forEach { p ->
-            p.windowed(2).forEach { (u, v) ->
-                follow.computeIfAbsent(u) { sortedSetOf() }.add(v)
+        forEachPath(source, target) { path ->
+            for (i in 0 until path.lastIndex) {
+                follow.computeIfAbsent(path[i]) { sortedSetOf() }.add(path[i + 1])
             }
         }
         val edgeWeights = mutableMapOf<Pair<String, String>, Double>()
@@ -937,29 +949,37 @@ private suspend fun buildPathRelations(
                 }
             }
         }
-        return paths.map { path ->
-            path to path.zipWithNext().sumOf { edgeWeights[it] ?: 0.0 } / (path.size - 1)
+        forEachPath(source, target) { path ->
+            val weight = (0 until path.lastIndex).sumOf { edgeWeights[path[it] to path[it + 1]] ?: 0.0 }
+            accept(path, weight / path.lastIndex)
         }
     }
 
-    val seen = mutableSetOf<List<String>>()
     val directedEdges = edgesList.toSet()
-    val finalPaths =
-        targetNodes
-            .flatMap { source ->
-                targetNodes.flatMap { target ->
-                    bfsWeightedPaths(source, target, pathsByPair[source to target].orEmpty(), threshold = 0.3, alpha = 0.8)
+    val bestPaths = mutableListOf<Pair<List<String>, Double>>()
+    val pathLimit = 15
+    for (source in targetNodes) {
+        for (target in targetNodes) {
+            scorePaths(source, target, threshold = 0.3, alpha = 0.8) { path, score ->
+                if (bestPaths.size == pathLimit && score <= bestPaths.last().second) return@scorePaths
+
+                // Reverse traversals are equivalent unless they can describe reciprocal edges.
+                val reverse = path.asReversed()
+                val duplicate = bestPaths.indexOfFirst { it.first == reverse }
+                if (duplicate >= 0 &&
+                    path.zipWithNext().none { (src, tgt) -> (src to tgt) in directedEdges && (tgt to src) in directedEdges }
+                ) {
+                    if (score <= bestPaths[duplicate].second) return@scorePaths
+                    bestPaths.removeAt(duplicate)
                 }
-            }.sortedByDescending { it.second }
-            .map { it.first }
-            .filter { path ->
-                // A reverse traversal can describe different edges when the graph has reciprocal relationships.
-                seen.add(path) &&
-                    (
-                        path.asReversed() !in seen ||
-                            path.zipWithNext().any { (src, tgt) -> (src to tgt) in directedEdges && (tgt to src) in directedEdges }
-                    )
-            }.take(15)
+
+                val before = bestPaths.indexOfFirst { it.second < score }
+                bestPaths.add(if (before < 0) bestPaths.size else before, path to score)
+                if (bestPaths.size > pathLimit) bestPaths.removeAt(pathLimit)
+            }
+        }
+    }
+    val finalPaths = bestPaths.map { it.first }
 
     val nodeDescriptions = mutableMapOf<String, String>()
 
