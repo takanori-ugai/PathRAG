@@ -798,4 +798,91 @@ class OperateTest {
             assertEquals("old answer", inFlight.await())
             assertTrue(cache.getById(param.mode).isNullOrEmpty())
         }
+
+    @Test
+    fun flowBasedPruningEliminatesLowResourceHubBranches() =
+        runBlocking {
+            val graph = FakeGraphStorage()
+            for (id in listOf("A", "C", "H", "T")) graph.upsertNode(id, emptyMap())
+            graph.upsertEdge("A", "C", mapOf("keywords" to "clean-ac"))
+            graph.upsertEdge("C", "T", mapOf("keywords" to "clean-ct"))
+            graph.upsertEdge("A", "H", mapOf("keywords" to "hub-ah"))
+            for (i in 1..20) {
+                val mid = "M$i"
+                graph.upsertNode(mid, emptyMap())
+                graph.upsertEdge("H", mid, mapOf("keywords" to "hub-hm-$i"))
+                graph.upsertEdge(mid, "T", mapOf("keywords" to "hub-mt-$i"))
+            }
+            val entities = FakeVectorStorage("entities", listOf(mapOf("entity_name" to "A"), mapOf("entity_name" to "T")))
+
+            suspend fun context(param: QueryParam): String =
+                kgQuery(
+                    "question",
+                    graph,
+                    entities,
+                    FakeVectorStorage("rels", emptyList()),
+                    FakeKVStorage("chunks", emptyMap()),
+                    param,
+                    mapOf("fixed_low_level_keywords" to listOf("entities")),
+                    { _, _, _, _, _, _, _ -> error("Fixed local keywords are sufficient") },
+                )
+
+            val pruned = context(QueryParam(mode = "local", onlyNeedContext = true))
+            assertTrue("clean-ac" in pruned && "clean-ct" in pruned)
+            assertFalse("hub-hm-" in pruned)
+
+            val unpruned =
+                context(
+                    QueryParam(
+                        mode = "local",
+                        onlyNeedContext = true,
+                        pathPruningThreshold = 0.0,
+                        maxTokenForLocalContext = 20_000,
+                    ),
+                )
+            assertTrue("clean-ac" in unpruned)
+            assertTrue("hub-hm-" in unpruned)
+        }
+
+    @Test
+    fun pathReliabilityOrdersAscendingAtEndAndRespectsPathParamLimits() =
+        runBlocking {
+            val graph = FakeGraphStorage()
+            graph.upsertNode("A", mapOf("entity_type" to "THING", "description" to "alpha", "source_id" to "doc1"))
+            graph.upsertNode("B", mapOf("entity_type" to "THING", "description" to "beta", "source_id" to "doc1"))
+            graph.upsertNode("X", mapOf("entity_type" to "THING", "description" to "mid1"))
+            graph.upsertNode("Y", mapOf("entity_type" to "THING", "description" to "mid2"))
+            graph.upsertEdge("A", "B", mapOf("keywords" to "direct-link"))
+            graph.upsertEdge("A", "X", mapOf("keywords" to "long-ax"))
+            graph.upsertEdge("X", "Y", mapOf("keywords" to "long-xy"))
+            graph.upsertEdge("Y", "B", mapOf("keywords" to "long-yb"))
+            val entities = FakeVectorStorage("entities", listOf(mapOf("entity_name" to "A"), mapOf("entity_name" to "B")))
+            val chunks = FakeKVStorage("chunks", mapOf("doc1" to mapOf("content" to "Shared evidence chunk")))
+
+            suspend fun context(param: QueryParam): String =
+                kgQuery(
+                    "question",
+                    graph,
+                    entities,
+                    FakeVectorStorage("rels", emptyList()),
+                    chunks,
+                    param,
+                    mapOf("fixed_low_level_keywords" to listOf("entities")),
+                    { _, _, _, _, _, _, _ -> error("Fixed local keywords are sufficient") },
+                )
+
+            val full = context(QueryParam(mode = "local", onlyNeedContext = true))
+            assertTrue(full.indexOf("-----Sources-----") in 0 until full.indexOf("-----low-level relationship information-----"))
+            val longIdx = full.indexOf("long-ax")
+            val directIdx = full.indexOf("direct-link")
+            assertTrue(longIdx in 0 until directIdx, "Expected lower-reliability 3-hop path before higher-reliability 1-hop path: $full")
+
+            val topOne = context(QueryParam(mode = "local", onlyNeedContext = true, pathTopK = 1))
+            assertTrue("direct-link" in topOne)
+            assertFalse("long-ax" in topOne)
+
+            val oneHopOnly = context(QueryParam(mode = "local", onlyNeedContext = true, maxPathHops = 1))
+            assertTrue("direct-link" in oneHopOnly)
+            assertFalse("long-ax" in oneHopOnly)
+        }
 }

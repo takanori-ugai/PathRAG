@@ -10,10 +10,14 @@ import kotlinx.coroutines.runBlocking
  * @property onlyNeedPrompt return only the generated prompt.
  * @property responseType target length/format hint for the LLM.
  * @property stream whether to stream responses when supported.
- * @property topK number of results to retrieve from vector stores.
+ * @property topK number of results to retrieve from vector stores (paper N = 40).
  * @property maxTokenForTextUnit token cap for text units in context.
  * @property maxTokenForGlobalContext token cap for global context.
  * @property maxTokenForLocalContext token cap for local context.
+ * @property pathTopK maximum number of relational paths retained for prompting (paper K = 15).
+ * @property pathDecayAlpha distance-aware resource propagation decay rate (paper alpha = 0.8).
+ * @property pathPruningThreshold early-stopping pruning threshold for flow-based pruning (paper theta = 0.05).
+ * @property maxPathHops maximum number of hops explored when extracting relational paths (default 3).
  */
 data class QueryParam(
     val mode: String = "hybrid",
@@ -25,7 +29,22 @@ data class QueryParam(
     val maxTokenForTextUnit: Int = 4000,
     val maxTokenForGlobalContext: Int = 3000,
     val maxTokenForLocalContext: Int = 5000,
-)
+    val pathTopK: Int = 15,
+    val pathDecayAlpha: Double = 0.8,
+    val pathPruningThreshold: Double = 0.05,
+    val maxPathHops: Int = 3,
+) {
+    init {
+        require(pathTopK >= 0) { "pathTopK must be non-negative: $pathTopK" }
+        require(pathDecayAlpha.isFinite() && pathDecayAlpha > 0.0 && pathDecayAlpha <= 1.0) {
+            "pathDecayAlpha must be in (0.0, 1.0]: $pathDecayAlpha"
+        }
+        require(pathPruningThreshold.isFinite() && pathPruningThreshold >= 0.0) {
+            "pathPruningThreshold must be finite and non-negative: $pathPruningThreshold"
+        }
+        require(maxPathHops >= 1) { "maxPathHops must be at least 1: $maxPathHops" }
+    }
+}
 
 /**
  * Optional addon parameters for LLM prompts/extraction.

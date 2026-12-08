@@ -668,20 +668,31 @@ suspend fun kgQuery(
             return@withContext Prompts.FAIL_RESPONSE
         }
 
+        val tiktokenModel = globalConfig["tiktoken_model_name"]?.toString()?.ifBlank { "gpt-4o-mini" } ?: "gpt-4o-mini"
         val (llEntities, llRelations, llText) =
             if (searchLocal) {
-                getNodeData(llKeywords, knowledgeGraphInst, entitiesVdb, textChunksDb, queryParam)
+                getNodeData(llKeywords, knowledgeGraphInst, entitiesVdb, textChunksDb, queryParam, tiktokenModel)
             } else {
                 Triple("", "", emptyList())
             }
         val (hlEntities, hlRelations, hlText) =
             if (searchGlobal) {
-                getEdgeData(hlKeywords, knowledgeGraphInst, relationshipsVdb, textChunksDb, queryParam)
+                getEdgeData(hlKeywords, knowledgeGraphInst, relationshipsVdb, textChunksDb, queryParam, tiktokenModel)
             } else {
                 Triple("", "", emptyList())
             }
         val context =
-            buildQueryContext(mode, llEntities, llRelations, llText, hlEntities, hlRelations, hlText, queryParam.maxTokenForTextUnit)
+            buildQueryContext(
+                mode,
+                llEntities,
+                llRelations,
+                llText,
+                hlEntities,
+                hlRelations,
+                hlText,
+                queryParam.maxTokenForTextUnit,
+                tiktokenModel,
+            )
         if (queryParam.onlyNeedContext) return@withContext context
         if (llEntities.isEmpty() && hlRelations.isEmpty()) return@withContext Prompts.FAIL_RESPONSE
 
@@ -709,9 +720,10 @@ private fun buildQueryContext(
     globalRelations: String,
     globalText: List<String>,
     maxTokenForTextUnit: Int,
+    tiktokenModel: String = "gpt-4o-mini",
 ): String {
     // High-level evidence takes precedence when both retrieval branches return the same text.
-    val combinedText = truncateByToken((globalText + localText).distinct(), maxTokenForTextUnit) { it }
+    val combinedText = truncateByToken((globalText + localText).distinct(), maxTokenForTextUnit, tiktokenModel) { it }
     val sourceRows =
         combinedText.mapIndexed { index, content ->
             listOf((index + 1).toString(), content)
@@ -726,10 +738,11 @@ private fun buildQueryContext(
             appendCsvSection("Sources", sources)
         }
         if (mode != "global") {
+            // Place Sources before local relational paths so the ascending-reliability paths stay at the end of the prompt.
+            if (mode == "local") appendCsvSection("Sources", sources)
             appendLine("-----local-information-----")
             appendCsvSection("low-level entity information", localEntities)
             appendCsvSection("low-level relationship information", localRelations)
-            if (mode == "local") appendCsvSection("Sources", sources)
         }
     }
 }
@@ -779,6 +792,7 @@ private suspend fun getNodeData(
     entitiesVdb: BaseVectorStorage,
     textChunksDb: BaseKVStorage<Map<String, Any>>,
     queryParam: QueryParam,
+    tiktokenModel: String = "gpt-4o-mini",
 ): Triple<String, String, List<String>> {
     val results = entitiesVdb.query(keywords, topK = queryParam.topK)
     val nodeDatas =
@@ -801,8 +815,8 @@ private suspend fun getNodeData(
 
     if (nodeDatas.isEmpty()) return Triple("", "", emptyList())
 
-    val textUnits = findMostRelatedTextUnitFromEntities(nodeDatas, queryParam, textChunksDb, knowledgeGraphInst)
-    val relations = buildPathRelations(nodeDatas, knowledgeGraphInst, queryParam) // Explore paths between entities
+    val textUnits = findMostRelatedTextUnitFromEntities(nodeDatas, queryParam, textChunksDb, knowledgeGraphInst, tiktokenModel)
+    val relations = buildPathRelations(nodeDatas, knowledgeGraphInst, queryParam, tiktokenModel) // Explore paths between entities
 
     val entitiesCsv =
         toCsv(
@@ -830,6 +844,7 @@ private suspend fun findMostRelatedTextUnitFromEntities(
     queryParam: QueryParam,
     textChunksDb: BaseKVStorage<Map<String, Any>>,
     graph: BaseGraphStorage,
+    tiktokenModel: String = "gpt-4o-mini",
 ): List<String> {
     val firstRank = linkedMapOf<String, Int>()
     val relationCounts = mutableMapOf<String, Int>()
@@ -853,7 +868,7 @@ private suspend fun findMostRelatedTextUnitFromEntities(
         firstRank.keys.sortedWith(
             compareBy<String> { firstRank.getValue(it) }.thenByDescending { relationCounts[it] ?: 0 },
         )
-    return retrieveTextUnits(orderedIds, textChunksDb, queryParam.maxTokenForTextUnit)
+    return retrieveTextUnits(orderedIds, textChunksDb, queryParam.maxTokenForTextUnit, tiktokenModel)
 }
 
 private fun sourceIds(value: Any?): List<String> =
@@ -868,20 +883,24 @@ private suspend fun retrieveTextUnits(
     ids: List<String>,
     textChunksDb: BaseKVStorage<Map<String, Any>>,
     budget: Int,
+    tiktokenModel: String = "gpt-4o-mini",
 ): List<String> {
     if (ids.isEmpty() || budget <= 0) return emptyList()
     val contents =
         textChunksDb.getByIds(ids).mapNotNull { chunk ->
             (chunk?.get("content") as? String)?.takeIf { it.isNotBlank() }
         }
-    return truncateByToken(contents, budget) { it }
+    return truncateByToken(contents, budget, tiktokenModel) { it }
 }
 
 private suspend fun buildPathRelations(
     nodeDatas: List<Map<String, Any>>,
     knowledgeGraphInst: BaseGraphStorage,
     queryParam: QueryParam,
+    tiktokenModel: String = "gpt-4o-mini",
 ): List<String> {
+    val pathLimit = queryParam.pathTopK
+    if (pathLimit <= 0) return emptyList()
     val targetNodes = nodeDatas.mapNotNull { it["entity_name"]?.toString() }.distinct()
     if (targetNodes.size < 2) return emptyList()
 
@@ -893,30 +912,60 @@ private suspend fun buildPathRelations(
     }
     if (adjacency.isEmpty()) return emptyList()
 
-    fun forEachPath(
+    val maxHops = queryParam.maxPathHops
+
+    fun collectTransitionSubgraph(
         source: String,
         target: String,
-        visit: (List<String>) -> Unit,
-    ) {
-        if (source == target) return
-        val targetNeighbors = adjacency[target] ?: return
-        for (first in adjacency[source].orEmpty()) {
-            if (first == source) continue
-            if (first == target) {
-                visit(listOf(source, target))
-                continue
+    ): Map<String, Set<String>> {
+        if (source == target) return emptyMap()
+        val targetNeighbors = adjacency[target] ?: return emptyMap()
+        val follow = mutableMapOf<String, MutableSet<String>>()
+        val currentPath = ArrayList<String>(maxHops + 1)
+        val inPath = HashSet<String>(maxHops + 1)
+
+        fun recordCurrentPath(endNode: String) {
+            for (i in 0 until currentPath.lastIndex) {
+                follow.computeIfAbsent(currentPath[i]) { sortedSetOf() }.add(currentPath[i + 1])
             }
-            for (second in adjacency[first].orEmpty()) {
-                if (second == source || second == first) continue
-                if (second == target) {
-                    visit(listOf(source, first, target))
-                } else if (second in targetNeighbors) {
-                    visit(listOf(source, first, second, target))
+            follow.computeIfAbsent(currentPath.last()) { sortedSetOf() }.add(endNode)
+        }
+
+        fun dfs(
+            current: String,
+            depth: Int,
+        ) {
+            if (depth == maxHops - 1) {
+                if (current in targetNeighbors) recordCurrentPath(target)
+                return
+            }
+            for (next in adjacency[current].orEmpty()) {
+                if (next in inPath) continue
+                if (next == target) {
+                    recordCurrentPath(target)
+                    continue
                 }
+                currentPath.add(next)
+                inPath.add(next)
+                dfs(next, depth + 1)
+                inPath.remove(next)
+                currentPath.removeAt(currentPath.lastIndex)
             }
         }
+
+        currentPath.add(source)
+        inPath.add(source)
+        dfs(source, 0)
+        return follow
     }
 
+    /**
+     * Flow-based pruning with distance awareness (PathRAG, arXiv:2502.14902 Section 3.2):
+     * - Initialize S(v_start) = 1 and S(v_i) = 0 for v_i != v_start.
+     * - Propagate resource across outgoing transitions: S(v_i) += alpha * flow(v_j) / |N(v_j, .)|.
+     * - Prune expansion from intermediate nodes whose per-neighbor share flow(v_i) / |N(v_i, .)| < theta.
+     * - Score each surviving path P = (V_P, E_P) as S(P) = (1 / |E_P|) * sum_{v in V_P} S(v).
+     */
     fun scorePaths(
         source: String,
         target: String,
@@ -924,52 +973,62 @@ private suspend fun buildPathRelations(
         alpha: Double,
         accept: (List<String>, Double) -> Unit,
     ) {
-        // Scoring depends on the union of transitions for this ordered pair.
-        val follow = mutableMapOf<String, MutableSet<String>>()
-        forEachPath(source, target) { path ->
-            for (i in 0 until path.lastIndex) {
-                follow.computeIfAbsent(path[i]) { sortedSetOf() }.add(path[i + 1])
-            }
-        }
-        val edgeWeights = mutableMapOf<Pair<String, String>, Double>()
+        val follow = collectTransitionSubgraph(source, target)
+        if (follow[source].isNullOrEmpty()) return
 
-        fun incEdge(
-            u: String,
-            v: String,
-            add: Double,
-        ) {
-            edgeWeights[u to v] = (edgeWeights[u to v] ?: 0.0) + add
-        }
+        val resource = mutableMapOf(source to 1.0)
+        var currentFlow = mapOf(source to 1.0)
+        var activePaths = mapOf(source to listOf(listOf(source)))
+        val survivingPaths = mutableListOf<List<String>>()
 
-        for (n in follow[source].orEmpty()) {
-            incEdge(source, n, 1.0 / follow[source]!!.size)
-            if (n == target) continue
-            if ((edgeWeights[source to n] ?: 0.0) > threshold) {
-                for (m in follow[n].orEmpty()) {
-                    val w = (edgeWeights[source to n] ?: 0.0) * alpha / follow[n]!!.size
-                    incEdge(n, m, w)
-                    if (m == target) continue
-                    if ((edgeWeights[n to m] ?: 0.0) > threshold) {
-                        for (k in follow[m].orEmpty()) {
-                            val w2 = (edgeWeights[n to m] ?: 0.0) * alpha / follow[m]!!.size
-                            incEdge(m, k, w2)
-                        }
+        for (hop in 0 until maxHops) {
+            val nextFlow = mutableMapOf<String, Double>()
+            val nextPaths = mutableMapOf<String, MutableList<List<String>>>()
+            for ((node, flow) in currentFlow) {
+                val paths = activePaths[node].orEmpty()
+                val neighbors = follow[node].orEmpty()
+                if (paths.isEmpty() || neighbors.isEmpty()) continue
+
+                val share = flow / neighbors.size
+                // Early stopping (Eq. 2): prune low-resource intermediate branches before further expansion.
+                if (hop > 0 && share < threshold) continue
+
+                val propagated = alpha * share
+                for (next in neighbors) {
+                    if (hop == maxHops - 1 && next != target) continue
+                    val extended = paths.mapNotNull { path -> if (next in path) null else path + next }
+                    if (extended.isEmpty()) continue
+
+                    resource[next] = (resource[next] ?: 0.0) + propagated
+                    if (next == target) {
+                        survivingPaths.addAll(extended)
+                    } else if (hop + 1 < maxHops) {
+                        nextFlow[next] = (nextFlow[next] ?: 0.0) + propagated
+                        nextPaths.computeIfAbsent(next) { mutableListOf() }.addAll(extended)
                     }
                 }
             }
+            if (nextFlow.isEmpty()) break
+            currentFlow = nextFlow
+            activePaths = nextPaths
         }
-        forEachPath(source, target) { path ->
-            val weight = (0 until path.lastIndex).sumOf { edgeWeights[path[it] to path[it + 1]] ?: 0.0 }
-            accept(path, weight / path.lastIndex)
+
+        for (path in survivingPaths) {
+            val reliability = path.sumOf { node -> resource[node] ?: 0.0 } / path.lastIndex
+            accept(path, reliability)
         }
     }
 
     val directedEdges = edgesList.toSet()
     val bestPaths = mutableListOf<Pair<List<String>, Double>>()
-    val pathLimit = 15
     for (source in targetNodes) {
         for (target in targetNodes) {
-            scorePaths(source, target, threshold = 0.3, alpha = 0.8) { path, score ->
+            scorePaths(
+                source = source,
+                target = target,
+                threshold = queryParam.pathPruningThreshold,
+                alpha = queryParam.pathDecayAlpha,
+            ) { path, score ->
                 if (bestPaths.size == pathLimit && score <= bestPaths.last().second) return@scorePaths
 
                 // Reverse traversals are equivalent unless they can describe reciprocal edges.
@@ -1025,18 +1084,20 @@ private suspend fun buildPathRelations(
         if (d != null) described.add(d)
     }
 
-    return truncateByToken(described, queryParam.maxTokenForLocalContext) { it }.asReversed()
+    // Reverse after top-K token truncation so paths appear in ascending reliability order (highest reliability last).
+    return truncateByToken(described, queryParam.maxTokenForLocalContext, tiktokenModel) { it }.asReversed()
 }
 
 private fun <T> truncateByToken(
     items: List<T>,
     maxToken: Int,
+    tiktokenModel: String = "gpt-4o-mini",
     text: (T) -> String,
 ): List<T> {
     if (maxToken <= 0) return emptyList()
     var remaining = maxToken
     return items.takeWhile {
-        remaining -= Tokenizer.encode(text(it), "gpt-4o-mini").size
+        remaining -= Tokenizer.encode(text(it), tiktokenModel).size
         remaining >= 0
     }
 }
@@ -1115,6 +1176,7 @@ private suspend fun getEdgeData(
     relationshipsVdb: BaseVectorStorage,
     textChunksDb: BaseKVStorage<Map<String, Any>>,
     queryParam: QueryParam,
+    tiktokenModel: String = "gpt-4o-mini",
 ): Triple<String, String, List<String>> {
     val results = relationshipsVdb.query(keywords, topK = queryParam.topK)
     val rankedEdges =
@@ -1140,6 +1202,7 @@ private suspend fun getEdgeData(
                     .thenByDescending { (it["weight"] as? Number)?.toDouble() ?: 1.0 },
             ),
             queryParam.maxTokenForGlobalContext,
+            tiktokenModel,
         ) { it["description"]?.toString().orEmpty() }
 
     if (edges.isEmpty()) return Triple("", "", emptyList())
@@ -1168,7 +1231,7 @@ private suspend fun getEdgeData(
         }
 
     val limitedNodes =
-        truncateByToken(nodeDatas, queryParam.maxTokenForLocalContext) {
+        truncateByToken(nodeDatas, queryParam.maxTokenForLocalContext, tiktokenModel) {
             it["description"].toString()
         }
     val textUnits =
@@ -1176,6 +1239,7 @@ private suspend fun getEdgeData(
             edges.flatMap { sourceIds(it["source_id"]) }.distinct(),
             textChunksDb,
             queryParam.maxTokenForTextUnit,
+            tiktokenModel,
         )
 
     val entitiesCsv =
