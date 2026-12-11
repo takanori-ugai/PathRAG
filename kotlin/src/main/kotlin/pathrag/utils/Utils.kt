@@ -1,7 +1,9 @@
 package pathrag.utils
 
 import io.github.oshai.kotlinlogging.KotlinLogging
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -113,6 +115,29 @@ fun computeMdHashId(
     return prefix + hashText
 }
 
+private const val RELATIONSHIP_VECTOR_PREFIX = "rel-v2-"
+
+internal fun relationshipVectorId(
+    source: String,
+    target: String,
+): String = endpointPairId(source, target, RELATIONSHIP_VECTOR_PREFIX)
+
+internal fun endpointPairId(
+    source: String,
+    target: String,
+    prefix: String,
+): String = computeMdHashId("${source.length}:$source$target", prefix)
+
+internal fun legacyRelationshipVectorId(
+    newId: String,
+    metadata: Map<String, Any?>,
+): String? {
+    if (!newId.startsWith(RELATIONSHIP_VECTOR_PREFIX)) return null
+    val source = metadata["src_id"] as? String ?: return null
+    val target = metadata["tgt_id"] as? String ?: return null
+    return computeMdHashId(source + target, prefix = "rel-")
+}
+
 /**
  * Produce a higher-order wrapper that enforces a maximum number of concurrent invocations for a suspending no-argument function.
  *
@@ -167,6 +192,9 @@ fun cosineSimilarity(
     return if (denom == 0.0) 0.0 else dot / denom
 }
 
+internal fun vectorSimilarityThreshold(config: Map<String, Any?>): Double =
+    (config["cosine_better_than_threshold"] as? Number)?.toDouble() ?: 0.2
+
 /**
  * Cached payload for persisted responses.
  *
@@ -192,6 +220,7 @@ private data class PersistEntry(
     val shape: List<Int>? = null,
     val min: Double? = null,
     val max: Double? = null,
+    val similarityScope: String? = null,
 )
 
 /**
@@ -213,9 +242,15 @@ class ResponseCache(
         val content: String,
         val prompt: String,
         val embedding: DoubleArray?,
+        val similarityScope: String? = null,
     )
 
     private val store = ConcurrentHashMap<String, MutableMap<String, Entry>>()
+    private val writeLock = Mutex()
+
+    @Volatile
+    internal var generation: Long = 0
+        private set
     private val cachePath: String? =
         (globalConfig["cache_path"] as? String)
             ?: (globalConfig["working_dir"] as? String)?.let { "$it/llm_cache.json" }
@@ -243,6 +278,8 @@ class ResponseCache(
         argsHash: String,
         content: String,
         prompt: String,
+        similarityScope: String? = null,
+        expectedGeneration: Long = generation,
     ) {
         val embedCfg =
             globalConfig["embedding_cache_config"]?.takeIf { it is Map<*, *> }?.let {
@@ -258,8 +295,25 @@ class ResponseCache(
             } else {
                 null
             }
-        store.computeIfAbsent(mode) { ConcurrentHashMap() }[argsHash] = Entry(content, prompt, embedding)
-        persist()
+        writeLock.withLock {
+            if (generation != expectedGeneration) return
+            store.computeIfAbsent(mode) { ConcurrentHashMap() }[argsHash] = Entry(content, prompt, embedding, similarityScope)
+            persist()
+        }
+    }
+
+    internal suspend fun clear() {
+        writeLock.withLock {
+            generation++
+            store.clear()
+            cachePath?.let {
+                java.nio.file.Files
+                    .deleteIfExists(
+                        java.nio.file.Path
+                            .of(it),
+                    )
+            }
+        }
     }
 
     /**
@@ -268,9 +322,9 @@ class ResponseCache(
      * When a direct cache hit for the given `mode` and `argsHash` exists, that content is returned.
      * If not, and embedding-based caching is enabled in `globalConfig` (via `embedding_cache_config`),
      * the function computes an embedding for `prompt`, finds the best-matching cached entry by cosine similarity,
-     * and returns the cached content if the best similarity meets or exceeds the configured threshold.
-     * If `use_llm_check` is enabled in the embedding cache config and an LLM checker is available in `globalConfig`,
-     * the cached match is optionally validated by the LLM before returning.
+     * and returns a candidate only if its similarity strictly exceeds the configured threshold.
+     * With `use_llm_check` enabled, a candidate must pass verification by the configured LLM checker.
+     * If the checker is unavailable, the lookup returns a cache miss.
      *
      * @param argsHash The deterministic hash of the request arguments used for exact cache lookup.
      * @param prompt The prompt text whose embedding may be used for similarity-based matching.
@@ -283,6 +337,7 @@ class ResponseCache(
         prompt: String,
         mode: String,
         allowSimilar: Boolean = true,
+        similarityScope: String? = null,
     ): String? {
         val modeCache = store[mode]
         if (modeCache != null) {
@@ -290,7 +345,7 @@ class ResponseCache(
             if (direct != null) return direct.content
         }
 
-        if (!allowSimilar) return null
+        if (!allowSimilar || modeCache.isNullOrEmpty()) return null
 
         val embedCfg =
             globalConfig["embedding_cache_config"]?.takeIf { it is Map<*, *> }?.let {
@@ -320,7 +375,8 @@ class ResponseCache(
 
         var best: Entry? = null
         var bestSim = -1.0
-        modeCache?.values?.forEach { entry ->
+        modeCache.values.forEach { entry ->
+            if (entry.similarityScope != similarityScope) return@forEach
             val cachedEmb = entry.embedding ?: return@forEach
             val sim = cosineSimilarity(currentEmbedding, cachedEmb)
             if (!sim.isNaN() && sim > bestSim) {
@@ -328,8 +384,9 @@ class ResponseCache(
                 best = entry
             }
         }
-        if (best != null && bestSim >= similarityThreshold) {
-            if (useLlmCheck && llmFunc != null) {
+        if (best != null && bestSim > similarityThreshold) {
+            if (useLlmCheck) {
+                if (llmFunc == null) return null
                 val promptTemplate =
                     (globalConfig["similarity_check_prompt"] as? String)
                         ?: Prompts.SIMILARITY_CHECK
@@ -347,13 +404,19 @@ class ResponseCache(
                             .replace("{original_prompt}", prompt)
                             .replace("{cached_prompt}", best.prompt)
                     }
+
+                // Provider callbacks can throw different exceptions. Any failed verification is a cache miss.
+                @Suppress("TooGenericExceptionCaught")
                 val llmScore =
-                    runCatching { llmFunc(promptCheck, null, emptyList(), false, false, 32, null).trim() }
-                        .getOrNull()
-                        ?.toDoubleOrNull()
-                if (llmScore != null && llmScore < similarityThreshold) {
-                    return null
-                }
+                    try {
+                        llmFunc(promptCheck, null, emptyList(), false, false, 32, null).trim().toDoubleOrNull()
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        internalLogger.warn(e) { "Could not verify similar cached response" }
+                        null
+                    }
+                if (llmScore == null || !llmScore.isFinite() || llmScore !in similarityThreshold..1.0) return null
             }
             return best.content
         }
@@ -373,6 +436,7 @@ class ResponseCache(
                         shape = q?.fourth,
                         min = q?.second,
                         max = q?.third,
+                        similarityScope = entry.similarityScope,
                     )
                 }
             }
@@ -407,7 +471,7 @@ class ResponseCache(
                             null
                         }
                     store.computeIfAbsent(mode) { ConcurrentHashMap() }[hash] =
-                        Entry(entry.content, entry.prompt, embedding)
+                        Entry(entry.content, entry.prompt, embedding, entry.similarityScope)
                 }
             }
         }.onFailure { internalLogger.warn(it) { "Failed to load cache from $path" } }

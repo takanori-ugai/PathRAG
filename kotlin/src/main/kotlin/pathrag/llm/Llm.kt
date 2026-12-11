@@ -1,22 +1,27 @@
 package pathrag.llm
 
 import dev.langchain4j.data.embedding.Embedding
+import dev.langchain4j.data.message.AiMessage
+import dev.langchain4j.data.message.ChatMessage
+import dev.langchain4j.data.message.SystemMessage
+import dev.langchain4j.data.message.UserMessage
 import dev.langchain4j.data.segment.TextSegment
 import dev.langchain4j.model.chat.ChatModel
+import dev.langchain4j.model.chat.request.ChatRequest
+import dev.langchain4j.model.chat.request.ResponseFormat
 import dev.langchain4j.model.embedding.EmbeddingModel
 import dev.langchain4j.model.ollama.OllamaChatModel
 import dev.langchain4j.model.ollama.OllamaEmbeddingModel
 import dev.langchain4j.model.openai.OpenAiChatModel
 import dev.langchain4j.model.openai.OpenAiEmbeddingModel
 import dev.langchain4j.model.output.Response
-import dev.langchain4j.service.AiServices
-import dev.langchain4j.service.SystemMessage
-import dev.langchain4j.service.UserMessage
-import dev.langchain4j.service.V
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import pathrag.prompt.Prompts
 import pathrag.utils.EmbeddingFunc
 import java.util.concurrent.ConcurrentHashMap
@@ -34,32 +39,34 @@ private const val DEFAULT_SYSTEM_PROMPT = "You are a helpful assistant."
 
 private val chatModels = ConcurrentHashMap<String, ChatModel>()
 private val embeddingModels = ConcurrentHashMap<String, EmbeddingModel>()
-private val chatServices = ConcurrentHashMap<String, TemplateChatService>()
 
-private interface TemplateChatService {
-    @SystemMessage("{{systemPrompt}}")
-    @UserMessage("{{history}}{{prompt}}")
-    fun chat(
-        @V("systemPrompt") systemPrompt: String,
-        @V("history") history: String,
-        @V("prompt") prompt: String,
-    ): String
+private fun chatRequest(
+    prompt: String,
+    systemPrompt: String?,
+    historyMessages: List<Map<String, String>>,
+): ChatRequest.Builder {
+    val messages =
+        buildList<ChatMessage> {
+            add(SystemMessage.from(systemPrompt?.takeIf { it.isNotBlank() } ?: DEFAULT_SYSTEM_PROMPT))
+            for (message in historyMessages) {
+                val content = message["content"] ?: continue
+                add(
+                    when (message["role"]) {
+                        "assistant" -> AiMessage.from(content)
+                        "system" -> SystemMessage.from(content)
+                        else -> UserMessage.from(content)
+                    },
+                )
+            }
+            add(UserMessage.from(prompt))
+        }
+    return ChatRequest.builder().messages(messages)
 }
 
-private fun templateClient(
-    key: String,
-    model: ChatModel,
-): TemplateChatService = chatServices.computeIfAbsent(key) { AiServices.create(TemplateChatService::class.java, model) }
-
-private fun buildHistoryBlock(historyMessages: List<Map<String, String>>): String {
-    if (historyMessages.isEmpty()) return ""
-    val joined =
-        historyMessages.joinToString("\n") { msg ->
-            val role = msg["role"] ?: "user"
-            val content = msg["content"] ?: ""
-            "$role: $content"
-        }
-    return "$joined\n"
+internal fun stubKeywordResponse(prompt: String): String {
+    val query = prompt.substringAfter(Prompts.KEYWORD_QUERY_START).substringBeforeLast(Prompts.KEYWORD_QUERY_END)
+    val keywords = JsonArray(listOf(JsonPrimitive(query)))
+    return JsonObject(mapOf("high_level_keywords" to keywords, "low_level_keywords" to keywords)).toString()
 }
 
 /**
@@ -75,7 +82,7 @@ private fun buildHistoryBlock(historyMessages: List<Map<String, String>>): Strin
  * @param systemPrompt Optional system-level prompt to prepend to the conversation.
  * @param historyMessages Conversation history as a list of maps with keys like `"role"` and `"content"`.
  * @param keywordExtraction When true, request keyword-style output (JSON with keyword arrays) instead of a normal completion.
- * @param maxTokens Optional maximum length (number of characters) to trim the returned stubbed response when the API key is missing.
+ * @param maxTokens Optional output token limit for OpenAI, also used as a character limit for the local stub.
  * @param stream Reserved for future streaming support; currently ignored in all code paths.
  * @param hashingKv Reserved for future request deduplication; currently ignored in all code paths.
  * @return The model's text response, a keyword JSON string when `keywordExtraction` is true, a prompt-derived stub
@@ -97,10 +104,10 @@ suspend fun openAiComplete(
         logger.warn { "OPENAI_API_KEY not set. Falling back to stubbed response." }
         delay(50)
         return if (keywordExtraction) {
-            """{"high_level_keywords": ["${prompt.take(10)}"], "low_level_keywords": ["${prompt.takeLast(10)}"]}"""
+            stubKeywordResponse(prompt)
         } else {
-            val history = buildHistoryBlock(historyMessages)
-            "${systemPrompt.orEmpty()} $history$prompt".trim().take(maxTokens ?: 4000)
+            val history = historyMessages.joinToString(" ") { it["content"].orEmpty() }
+            "${systemPrompt.orEmpty()} $history $prompt".trim().take(maxTokens ?: 4000)
         }
     }
 
@@ -122,8 +129,10 @@ suspend fun openAiComplete(
             builder.build()
         }
 
-    val historyBlock = buildHistoryBlock(historyMessages)
-    val systemBlock = systemPrompt?.takeIf { it.isNotBlank() } ?: DEFAULT_SYSTEM_PROMPT
+    val request = chatRequest(prompt, systemPrompt, historyMessages)
+    maxTokens?.takeIf { it > 0 }?.let { request.maxOutputTokens(it) }
+    if (keywordExtraction) request.responseFormat(ResponseFormat.JSON)
+    val chatRequest = request.build()
 
     return withContext(Dispatchers.IO) {
         val maxAttempts = (System.getenv("OPENAI_RETRY_ATTEMPTS")?.toIntOrNull() ?: 3).coerceAtLeast(1)
@@ -133,7 +142,7 @@ suspend fun openAiComplete(
             retryWithBackoff(
                 maxAttempts,
                 backoffMs,
-                operation = { templateClient(chatKey, chatModel).chat(systemBlock, historyBlock, prompt) },
+                operation = { chatModel.chat(chatRequest).aiMessage().text() },
                 onError = { e: RuntimeException, attempt: Int ->
                     lastError = e
                     logger.warn(e) { "OpenAI chat attempt ${attempt + 1} failed for model $modelName" }
@@ -191,8 +200,7 @@ suspend fun ollamaComplete(
             builder.build()
         }
 
-    val historyBlock = buildHistoryBlock(historyMessages)
-    val systemBlock = systemPrompt?.takeIf { it.isNotBlank() } ?: DEFAULT_SYSTEM_PROMPT
+    val chatRequest = chatRequest(prompt, systemPrompt, historyMessages).build()
 
     return withContext(Dispatchers.IO) {
         val maxAttempts = (System.getenv("OLLAMA_RETRY_ATTEMPTS")?.toIntOrNull() ?: 3).coerceAtLeast(1)
@@ -202,7 +210,7 @@ suspend fun ollamaComplete(
             retryWithBackoff(
                 maxAttempts,
                 backoffMs,
-                operation = { templateClient(chatKey, chatModel).chat(systemBlock, historyBlock, prompt) },
+                operation = { chatModel.chat(chatRequest).aiMessage().text() },
                 onError = { e: RuntimeException, attempt: Int ->
                     lastError = e
                     logger.warn(e) { "Ollama chat attempt ${attempt + 1} failed for model $modelName" }

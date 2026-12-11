@@ -13,6 +13,9 @@ import org.neo4j.driver.Values
 import pathrag.base.BaseVectorStorage
 import pathrag.utils.EmbeddingFunc
 import pathrag.utils.computeMdHashId
+import pathrag.utils.cosineSimilarity
+import pathrag.utils.legacyRelationshipVectorId
+import pathrag.utils.vectorSimilarityThreshold
 
 /**
  * Neo4j-backed vector storage using native vector indexes when available.
@@ -82,7 +85,7 @@ class Neo4jVectorStorage(
         query: String,
         topK: Int,
     ): List<Map<String, Any?>> {
-        if (query.isBlank()) return emptyList()
+        if (query.isBlank() || topK <= 0) return emptyList()
         val embeddings =
             try {
                 embeddingFunc(listOf(query))
@@ -92,7 +95,8 @@ class Neo4jVectorStorage(
             }
         if (embeddings.isEmpty()) return emptyList()
         val queryEmbedding = embeddings.first()
-        queryWithIndex(queryEmbedding, topK)?.let { return it }
+        val threshold = vectorSimilarityThreshold(globalConfig)
+        queryWithIndex(queryEmbedding, topK, threshold)?.let { return it }
 
         val maxFallbackVectors = (globalConfig["max_fallback_vectors"] as? Int) ?: 10000
         val vectors =
@@ -117,7 +121,8 @@ class Neo4jVectorStorage(
                         }?.toMap()
                         ?: emptyMap()
                 val score = cosineSimilarity(queryEmbedding, emb)
-                mapOf("content" to content, "score" to score) + meta
+                if (!score.isFinite() || score < threshold) return@mapNotNull null
+                meta + mapOf("content" to content, "score" to score)
             }.sortedByDescending { (it["score"] as? Double) ?: 0.0 }
             .take(topK)
     }
@@ -162,6 +167,13 @@ class Neo4jVectorStorage(
                         "SET v += \$meta",
                     Values.parameters("id", entry.key, "content", content, "embedding", vector.toList(), "meta", meta),
                 )
+                val legacyId = legacyRelationshipVectorId(entry.key, meta)
+                if (legacyId != null) {
+                    tx.run(
+                        "MATCH (v:$nodeLabel {id:\$id, src_id:\$src, tgt_id:\$tgt}) DETACH DELETE v",
+                        Values.parameters("id", legacyId, "src", meta["src_id"], "tgt", meta["tgt_id"]),
+                    )
+                }
             }
         }
     }
@@ -195,8 +207,7 @@ class Neo4jVectorStorage(
     /**
      * Deletes the vector node representing the relationship between two entities.
      *
-     * Removes any vector whose id equals the computed relation id for the pair or whose `src_id` and `tgt_id` properties
-     * match the provided ids.
+     * Matches the stored endpoint metadata for either vector ID format.
      *
      * @param srcId The source entity id.
      * @param tgtId The target entity id.
@@ -205,11 +216,10 @@ class Neo4jVectorStorage(
         srcId: String,
         tgtId: String,
     ) {
-        val relId = computeMdHashId(srcId + tgtId, prefix = "rel-")
         write { tx ->
             tx.run(
-                "MATCH (v:$nodeLabel) WHERE v.id = \$id OR (v.src_id = \$src AND v.tgt_id = \$tgt) DETACH DELETE v",
-                Values.parameters("id", relId, "src", srcId, "tgt", tgtId),
+                "MATCH (v:$nodeLabel {src_id:\$src, tgt_id:\$tgt}) DETACH DELETE v",
+                Values.parameters("src", srcId, "tgt", tgtId),
             )
         }
     }
@@ -259,6 +269,7 @@ class Neo4jVectorStorage(
     private suspend fun queryWithIndex(
         queryEmbedding: DoubleArray,
         topK: Int,
+        threshold: Double,
     ): List<Map<String, Any?>>? =
         runCatching {
             ensureVectorIndex(queryEmbedding.size)
@@ -269,7 +280,11 @@ class Neo4jVectorStorage(
                             "YIELD node, score " +
                             "RETURN node, score",
                         Values.parameters("indexName", vectorIndexName, "k", topK, "embedding", queryEmbedding.toList()),
-                    ).list { rec -> rec.toIndexedEntry() }
+                    ).list { rec -> rec.toIndexedEntry(queryEmbedding) }
+                    .filter {
+                        val score = it["score"] as Double
+                        score.isFinite() && score >= threshold
+                    }.sortedByDescending { it["score"] as Double }
             }
         }.onFailure { ex ->
             logger.warn(
@@ -290,32 +305,18 @@ class Neo4jVectorStorage(
         )
     }
 
-    private fun Record.toIndexedEntry(): Map<String, Any?> {
+    private fun Record.toIndexedEntry(queryEmbedding: DoubleArray): Map<String, Any?> {
         val node = this["node"].asNode()
         val props = node.asMap { it.asObject() }
         val meta = props.filterKeys { metaFields.contains(it) }
         val content = props["content"]?.toString().orEmpty()
-        val score = this["score"].asDouble()
-        return mapOf("content" to content, "score" to score) + meta
-    }
-
-    private fun cosineSimilarity(
-        a: DoubleArray,
-        b: DoubleArray,
-    ): Double {
-        if (a.size != b.size) {
-            logger.warn { "Cannot compute cosine similarity for vectors of different dimensions: ${a.size} vs ${b.size}" }
-            return 0.0
-        }
-        if (a.isEmpty()) return 0.0
-        var dot = 0.0
-        var normA = 0.0
-        var normB = 0.0
-        for (i in a.indices) {
-            dot += a[i] * b[i]
-            normA += a[i] * a[i]
-            normB += b[i] * b[i]
-        }
-        return if (normA == 0.0 || normB == 0.0) 0.0 else dot / (kotlin.math.sqrt(normA) * kotlin.math.sqrt(normB))
+        val embedding =
+            (props["embedding"] as? List<*>)
+                .orEmpty()
+                .filterIsInstance<Number>()
+                .map(Number::toDouble)
+                .toDoubleArray()
+        val score = cosineSimilarity(queryEmbedding, embedding)
+        return meta + mapOf("content" to content, "score" to score)
     }
 }

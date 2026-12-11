@@ -1,8 +1,11 @@
 package pathrag.storage
 
+import com.mongodb.client.model.Aggregates
+import com.mongodb.client.model.DeleteOneModel
 import com.mongodb.client.model.Filters
 import com.mongodb.client.model.ReplaceOneModel
 import com.mongodb.client.model.ReplaceOptions
+import com.mongodb.client.model.WriteModel
 import com.mongodb.kotlin.client.coroutine.MongoClient
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.map
@@ -11,10 +14,15 @@ import pathrag.base.BaseGraphStorage
 import pathrag.base.BaseKVStorage
 import pathrag.base.BaseVectorStorage
 import pathrag.utils.EmbeddingFunc
+import pathrag.utils.WeightedGraphEdge
 import pathrag.utils.computeMdHashId
 import pathrag.utils.computePagerankLocal
 import pathrag.utils.cosineSimilarity
+import pathrag.utils.embedNode2Vec
+import pathrag.utils.endpointPairId
+import pathrag.utils.legacyRelationshipVectorId
 import pathrag.utils.log
+import pathrag.utils.vectorSimilarityThreshold
 
 /**
  * MongoDB-backed key-value storage that persists documents per namespace.
@@ -222,7 +230,7 @@ class MongoVectorStorage(
         query: String,
         topK: Int,
     ): List<Map<String, Any?>> {
-        if (query.isBlank()) return emptyList()
+        if (query.isBlank() || topK <= 0) return emptyList()
         val embeddings =
             try {
                 embeddingFunc(listOf(query))
@@ -231,6 +239,7 @@ class MongoVectorStorage(
                 return emptyList()
             }
         val queryEmbedding = embeddings.firstOrNull() ?: return emptyList()
+        val threshold = vectorSimilarityThreshold(globalConfig)
         val docs = collection.find().toList()
         return docs
             .mapNotNull { doc ->
@@ -239,6 +248,7 @@ class MongoVectorStorage(
                 val content = doc.getString("content") ?: ""
                 val meta = doc.filterKeys { metaFields.contains(it) }
                 val score = cosineSimilarity(queryEmbedding, embedding)
+                if (!score.isFinite() || score < threshold) return@mapNotNull null
                 mapOf("content" to content, "score" to score) + meta
             }.sortedByDescending { (it["score"] as? Double) ?: 0.0 }
             .take(topK)
@@ -270,23 +280,31 @@ class MongoVectorStorage(
         }
         val opts = ReplaceOptions().upsert(true)
         val writes =
-            validPairs.mapIndexedNotNull { idx, pair ->
-                val (entry, content) = pair
-                val vector = embeddings[idx]
-                val meta = entry.value.filterKeys { metaFields.contains(it) }
-                val doc =
-                    org.bson.Document(
-                        mapOf(
-                            "_id" to entry.key,
-                            "content" to content,
-                            "embedding" to vector.toList(),
-                        ) + meta,
+            buildList<WriteModel<org.bson.Document>> {
+                validPairs.forEachIndexed { index, (entry, content) ->
+                    val meta = entry.value.filterKeys { it in metaFields }
+                    val doc =
+                        org.bson.Document(
+                            mapOf(
+                                "_id" to entry.key,
+                                "content" to content,
+                                "embedding" to embeddings[index].toList(),
+                            ) + meta,
+                        )
+                    add(ReplaceOneModel(Filters.eq("_id", entry.key), doc, opts))
+                    val legacyId = legacyRelationshipVectorId(entry.key, meta) ?: return@forEachIndexed
+                    add(
+                        DeleteOneModel(
+                            Filters.and(
+                                Filters.eq("_id", legacyId),
+                                Filters.eq("src_id", meta["src_id"]),
+                                Filters.eq("tgt_id", meta["tgt_id"]),
+                            ),
+                        ),
                     )
-                ReplaceOneModel(Filters.eq("_id", entry.key), doc, opts)
+                }
             }
-        if (writes.isNotEmpty()) {
-            collection.bulkWrite(writes)
-        }
+        collection.bulkWrite(writes)
     }
 
     /**
@@ -319,8 +337,7 @@ class MongoVectorStorage(
     /**
      * Delete the relation between two entities identified by their IDs.
      *
-     * Deletes a relation document using the legacy hashed relation ID and also removes any documents
-     * whose `src_id` and `tgt_id` fields match the provided IDs.
+     * Matches the stored endpoint metadata for either vector ID format.
      *
      * @param srcId ID of the source entity.
      * @param tgtId ID of the target entity.
@@ -329,9 +346,6 @@ class MongoVectorStorage(
         srcId: String,
         tgtId: String,
     ) {
-        val relId = computeMdHashId(srcId + tgtId, prefix = "rel-")
-        // Delete by both the hashed id (legacy) and the src/tgt metadata.
-        collection.deleteOne(Filters.eq("_id", relId))
         collection.deleteMany(Filters.and(Filters.eq("src_id", srcId), Filters.eq("tgt_id", tgtId)))
     }
 
@@ -394,20 +408,27 @@ class MongoGraphStorage(
      * Compute the number of edges connected to a node.
      *
      * @param nodeId Identifier of the node whose incident edges are counted.
-     * @return The number of documents where `src` or `tgt` equals the given `nodeId`.
+     * @return The sum of incoming and outgoing edges, counting a self-loop twice.
      */
-    override suspend fun nodeDegree(nodeId: String): Int =
-        edgeCollection.countDocuments(Filters.or(Filters.eq("src", nodeId), Filters.eq("tgt", nodeId))).toInt()
-
-    /**
-     * Computes an integer indicator of whether an edge exists between two nodes.
-     *
-     * @return `1` if an edge exists from `srcId` to `tgtId`, `0` otherwise.
-     */
-    override suspend fun edgeDegree(
-        srcId: String,
-        tgtId: String,
-    ): Int = if (hasEdge(srcId, tgtId)) 1 else 0
+    override suspend fun nodeDegree(nodeId: String): Int {
+        val incidentEdges = Filters.or(Filters.eq("src", nodeId), Filters.eq("tgt", nodeId))
+        val degreeContribution = org.bson.Document("\$cond", listOf(org.bson.Document("\$eq", listOf("\$src", "\$tgt")), 2, 1))
+        val degree =
+            edgeCollection
+                .aggregate(
+                    listOf(
+                        Aggregates.match(incidentEdges),
+                        org.bson.Document(
+                            "\$group",
+                            org.bson.Document("_id", null).append(
+                                "degree",
+                                org.bson.Document("\$sum", degreeContribution),
+                            ),
+                        ),
+                    ),
+                ).firstOrNull()
+        return (degree?.get("degree") as? Number)?.toInt() ?: 0
+    }
 
     /**
      * Retrieve a node document by its identifier.
@@ -455,6 +476,9 @@ class MongoGraphStorage(
             .map { doc -> doc.getString("src") to doc.getString("tgt") }
             .toList()
 
+    override suspend fun getNodeOutEdges(nodeId: String): List<Pair<String, String>> =
+        edgeCollection.find(Filters.eq("src", nodeId)).map { nodeId to it.getString("tgt") }.toList()
+
     /**
      * Upserts a node document into the node collection for the given node id.
      *
@@ -474,8 +498,7 @@ class MongoGraphStorage(
     /**
      * Insert or replace an edge document linking two nodes using the provided edge data.
      *
-     * The stored document will include a computed `_id` (MD hash of `sourceNodeId + targetNodeId` with prefix `"edge-"`),
-     * and will always contain `src` and `tgt` fields set to the provided node IDs.
+     * Existing edges keep their ID. New edge IDs encode both endpoints before hashing.
      *
      * @param sourceNodeId The source node identifier for the edge.
      * @param targetNodeId The target node identifier for the edge.
@@ -487,17 +510,19 @@ class MongoGraphStorage(
         targetNodeId: String,
         edgeData: Map<String, Any?>,
     ) {
+        val legacyId = computeMdHashId(sourceNodeId + targetNodeId, prefix = "edge-")
+        val legacyFilter = Filters.and(Filters.eq("_id", legacyId), Filters.eq("src", sourceNodeId), Filters.eq("tgt", targetNodeId))
         val doc =
             org.bson
                 .Document(edgeData)
-                .append("_id", computeMdHashId(sourceNodeId + targetNodeId, prefix = "edge-"))
                 .append("src", sourceNodeId)
                 .append("tgt", targetNodeId)
-        edgeCollection.replaceOne(
-            Filters.and(Filters.eq("src", sourceNodeId), Filters.eq("tgt", targetNodeId)),
-            doc,
-            ReplaceOptions().upsert(true),
-        )
+                .append("_id", legacyId)
+        if (edgeCollection.replaceOne(legacyFilter, doc).matchedCount != 0L) return
+
+        val id = endpointPairId(sourceNodeId, targetNodeId, prefix = "edge-v2-")
+        doc["_id"] = id
+        edgeCollection.replaceOne(Filters.eq("_id", id), doc, ReplaceOptions().upsert(true))
     }
 
     /**
@@ -534,7 +559,9 @@ class MongoGraphStorage(
     /**
      * Generate embeddings for all nodes using the given algorithm.
      *
-     * Currently supports "node2vec" (case-insensitive); other values fall back to the same metadata-based embedding path.
+     * Supports directed, weighted node2vec walks and metadata embeddings.
+     * With usable edges, isolated nodes receive zero vectors in the trained space.
+     * With no usable edges, all nodes use metadata embeddings.
      *
      * @param algorithm The embedding algorithm name to use.
      * @return A pair where the first element is a flattened `DoubleArray` containing embedding vectors and the second
@@ -543,12 +570,26 @@ class MongoGraphStorage(
     override suspend fun embedNodes(algorithm: String): Pair<DoubleArray, List<String>> {
         val labels = nodes()
         if (labels.isEmpty()) return DoubleArray(0) to emptyList()
-        return when (algorithm.lowercase()) {
-            "node2vec" -> runMetadataEmbedding(labels)
+        if (!algorithm.equals("node2vec", ignoreCase = true)) return runMetadataEmbedding(labels)
+        val weightedEdges =
+            edgeCollection
+                .find()
+                .projection(
+                    org.bson
+                        .Document("src", 1)
+                        .append("tgt", 1)
+                        .append("weight", 1),
+                ).map { doc ->
+                    WeightedGraphEdge(doc.getString("src"), doc.getString("tgt"), (doc["weight"] as? Number)?.toDouble() ?: 1.0)
+                }.toList()
+        val (embeddings, connected) = embedNode2Vec(labels, weightedEdges, globalConfig)
+        if (connected.isEmpty()) return runMetadataEmbedding(labels)
+        val isolated = labels - connected.toSet()
+        if (isolated.isEmpty()) return embeddings to connected
 
-            // placeholder; no random-walk embedding
-            else -> runMetadataEmbedding(labels)
-        }
+        // With no walks linking these nodes to the trained space, use zero vectors in that space.
+        val dimensions = embeddings.size / connected.size
+        return embeddings.copyOf(Math.multiplyExact(labels.size, dimensions)) to (connected + isolated)
     }
 
     /**

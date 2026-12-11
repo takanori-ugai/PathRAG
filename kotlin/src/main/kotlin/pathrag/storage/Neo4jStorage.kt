@@ -10,7 +10,9 @@ import org.neo4j.driver.Record
 import org.neo4j.driver.TransactionContext
 import org.neo4j.driver.Values
 import pathrag.base.BaseGraphStorage
+import pathrag.utils.WeightedGraphEdge
 import pathrag.utils.computePagerankLocal
+import pathrag.utils.embedNode2Vec
 import java.io.Closeable
 import kotlin.math.abs
 
@@ -108,25 +110,15 @@ class Neo4jStorage(
         read { tx ->
             tx
                 .run(
-                    "MATCH (n:$nodeLabel {id:\$id})-[r]-() RETURN count(r) AS deg",
+                    "MATCH (n:$nodeLabel {id:\$id}) " +
+                        "RETURN COUNT { (n)-[:$relType]->(:$nodeLabel) } + " +
+                        "COUNT { (n)<-[:$relType]-(:$nodeLabel) } AS deg",
                     Values.parameters("id", nodeId),
                 ).list()
                 .firstOrNull()
                 ?.get("deg")
                 ?.asInt() ?: 0
         }
-
-    /**
-     * Determine whether an edge exists from the source node to the target node.
-     *
-     * @param srcId The source node identifier.
-     * @param tgtId The target node identifier.
-     * @return `1` if an edge from `srcId` to `tgtId` exists, `0` otherwise.
-     */
-    override suspend fun edgeDegree(
-        srcId: String,
-        tgtId: String,
-    ): Int = if (hasEdge(srcId, tgtId)) 1 else 0
 
     /**
      * Retrieve properties for a node by its id.
@@ -330,97 +322,25 @@ class Neo4jStorage(
         write { tx -> tx.run("MATCH (n:$nodeLabel) DETACH DELETE n") }
     }
 
-    /**
-     * Produce numeric embeddings for all nodes using the specified algorithm.
-     *
-     * If `algorithm` equals "node2vec" (case-insensitive) attempts to compute node2vec embeddings via Neo4j GDS and falls
-     * back to a simple PageRank/degree embedding if node2vec is unavailable; for any other algorithm uses a fallback
-     * embedding composed of PageRank and node degree.
-     *
-     * @param algorithm Name of the embedding algorithm to use (e.g., "node2vec"). Case is ignored.
-     * @return A pair where the first element is a flattened DoubleArray of embeddings (concatenated per-node vectors)
-     *         and the second element is the list of node ids in the same order as the embeddings. If there are no nodes,
-     *         returns an empty array and an empty list.
-     */
+    /** Produce node2vec or PageRank/degree embeddings in node ID order. */
     override suspend fun embedNodes(algorithm: String): Pair<DoubleArray, List<String>> {
-        return if (algorithm.lowercase() == "node2vec") {
-            runNode2VecGds(globalConfig["node2vec_dim"] as? Int ?: 64)
-        } else {
-            val labels = nodes()
-            if (labels.isEmpty()) return DoubleArray(0) to emptyList()
-            val ranks = computePagerank()
-            val degs = labels.map { nodeDegree(it).toDouble() }
-            val vecs =
-                labels.mapIndexed { idx, id ->
-                    doubleArrayOf(ranks[id] ?: 0.0, degs[idx])
-                }
-            val flat = vecs.flatMap { it.asIterable() }.toDoubleArray()
-            flat to labels
-        }
-    }
-
-    /**
-     * Compute node embeddings using Neo4j GDS node2vec, falling back to a PageRank/degree-based embedding if node2vec is
-     * not available or fails.
-     *
-     * @param dim The embedding dimensionality to request from node2vec.
-     * @return A pair where the first element is a flattened DoubleArray containing the concatenated embedding vectors
-     *         (ordered by node) and the second element is a List of node ids (as strings) in the same order as the
-     *         embeddings. The flattened array length will be `labels.size * dim` when node2vec succeeds; fallback
-     *         embeddings use a 2-dimensional scheme per node.
-     */
-    @Suppress("TooGenericExceptionCaught")
-    private suspend fun runNode2VecGds(dim: Int): Pair<DoubleArray, List<String>> =
-        withContext(Dispatchers.IO) {
-            val labels = mutableListOf<String>()
-            val vectors = mutableListOf<DoubleArray>()
-            val graphName = "pathrag_${namespace}_gds"
-            try {
-                driver.session().use { session ->
-                    runCatching {
-                        session
-                            .run(
-                                "CALL gds.graph.drop(\$g, false) YIELD graphName",
-                                Values.parameters("g", graphName),
-                            ).consume()
-                    }
-                    session
+        if (!algorithm.equals("node2vec", ignoreCase = true)) return computeFallbackEmbeddings()
+        val (labels, weightedEdges) =
+            read { tx ->
+                val labels = tx.run("MATCH (n:$nodeLabel) RETURN n.id AS id").list { it.get("id").asString() }
+                val weightedEdges =
+                    tx
                         .run(
-                            "CALL gds.graph.project(\$g, \$labels, {`$relType`:{orientation:'UNDIRECTED'}})",
-                            Values.parameters("g", graphName, "labels", listOf(nodeLabel)),
-                        ).consume()
-                    val result =
-                        session.run(
-                            "CALL gds.beta.node2vec.stream(\$g, {embeddingDimension:\$dim}) " +
-                                "YIELD nodeId, embedding " +
-                                "RETURN gds.util.asNode(nodeId).id AS key, embedding",
-                            Values.parameters("g", graphName, "dim", dim),
-                        )
-                    result.list { rec: Record ->
-                        val key = rec.get("key").asString()
-                        val emb = rec.get("embedding").asList { (it as Number).toDouble() }.toDoubleArray()
-                        labels.add(key)
-                        vectors.add(emb)
-                        Unit
-                    }
-                }
-            } catch (ex: IllegalStateException) {
-                logger.warn(ex) { "Neo4j node2vec failed; falling back to pagerank/degree." }
-                return@withContext computeFallbackEmbeddings()
-            } finally {
-                runCatching {
-                    driver.session().use {
-                        it.run("CALL gds.graph.drop(\$g, false) YIELD graphName", Values.parameters("g", graphName)).consume()
-                    }
-                }
+                            "MATCH (s:$nodeLabel)-[r:$relType]->(t:$nodeLabel) " +
+                                "RETURN s.id AS src, t.id AS tgt, coalesce(r.weight, 1.0) AS weight",
+                        ).list { rec ->
+                            val weight = (rec.get("weight").asObject() as? Number)?.toDouble() ?: 1.0
+                            WeightedGraphEdge(rec.get("src").asString(), rec.get("tgt").asString(), weight)
+                        }
+                labels to weightedEdges
             }
-
-            if (labels.isEmpty() || vectors.isEmpty()) {
-                return@withContext computeFallbackEmbeddings()
-            }
-            val flat = vectors.flatMap { it.asIterable() }.toDoubleArray()
-            flat to labels
-        }
+        return embedNode2Vec(labels, weightedEdges, globalConfig)
+    }
 
     private suspend fun computeFallbackEmbeddings(): Pair<DoubleArray, List<String>> {
         val fallbackLabels = nodes()

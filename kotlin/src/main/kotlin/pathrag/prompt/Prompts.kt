@@ -56,6 +56,10 @@ Do not include information where the supporting evidence for it is not provided.
 Add sections and commentary to the response as appropriate for the length and format. Style the response in markdown.
 """
 
+    internal const val KEYWORD_QUERY_START = "-Real Data-\n######################\nQuery: "
+    internal const val KEYWORD_QUERY_END =
+        "\n######################\nThe `Output` should be human text, not unicode characters. Keep the same language as `Query`.\nOutput:"
+
     /**
      * Prompt for keyword extraction from user queries.
      */
@@ -80,12 +84,7 @@ Given the query, list both high-level and low-level keywords. High-level keyword
 {{examples}}
 
 #############################
--Real Data-
-######################
-Query: {{query}}
-######################
-The `Output` should be human text, not unicode characters. Keep the same language as `Query`.
-Output:
+${KEYWORD_QUERY_START}{{query}}${KEYWORD_QUERY_END}
 
 """
 
@@ -170,11 +169,11 @@ Use {{language}} as output language.
 1. Identify all entities. For each entity, extract:
    - entity_name: Name of the entity, use same language as input text. If English, capitalize the name.
    - entity_type: One of the following types: [{{entity_types}}]
-   - description: Comprehensive description of the entity's attributes and activities (<= 200 chars)
-2. Identify all pairs of related entities. For each relationship, extract:
+   - description: Comprehensive description of the entity's attributes and activities
+2. Identify all pairs of entities that are clearly related. For each relationship, extract:
    - src_id: source entity name (as identified in step 1)
    - tgt_id: target entity name (as identified in step 1)
-   - description: why the source and target are related (<= 200 chars)
+   - description: why the source and target are related
    - keywords: high-level keywords summarizing the relationship
    - weight: numeric strength score
 
@@ -301,6 +300,19 @@ Output:
      */
     const val ENTITY_IF_LOOP_JSON =
         "It appears some entities/relationships may have still been missed. Answer YES | NO if there are still items that need to be added."
+
+    internal fun renderKeywordExtraction(
+        query: String,
+        examples: String,
+    ): String =
+        render(
+            KEYWORDS_EXTRACTION,
+            mapOf(
+                "query" to query,
+                // A copied prompt can contain the query delimiter inside the examples.
+                "examples" to examples.replace(KEYWORD_QUERY_START, KEYWORD_QUERY_START.replace("-Real Data-", "-Example Data-")),
+            ),
+        )
 
     /**
      * Render a prompt template using LangChain4j templating rules.

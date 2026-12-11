@@ -1,7 +1,15 @@
 package pathrag
 
 import io.github.oshai.kotlinlogging.KotlinLogging
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import pathrag.base.AddonParams
 import pathrag.base.BaseGraphStorage
 import pathrag.base.BaseKVStorage
@@ -14,8 +22,11 @@ import pathrag.llm.defaultEmbeddingFunc
 import pathrag.llm.ollamaComplete
 import pathrag.llm.openAiComplete
 import pathrag.operate.chunkingByTokenSize
-import pathrag.operate.extractEntities
+import pathrag.operate.extractAndIndexEntities
 import pathrag.operate.kgQuery
+import pathrag.operate.normalizeGraphId
+import pathrag.prompt.Prompts
+import pathrag.storage.FileSnapshot
 import pathrag.storage.JsonKVStorage
 import pathrag.storage.MongoGraphStorage
 import pathrag.storage.MongoKVStorage
@@ -25,28 +36,27 @@ import pathrag.storage.Neo4jKVStorage
 import pathrag.storage.Neo4jStorage
 import pathrag.storage.Neo4jVectorStorage
 import pathrag.storage.NetworkXStorage
+import pathrag.utils.EmbeddingFunc
 import pathrag.utils.ResponseCache
 import pathrag.utils.computeMdHashId
+import pathrag.utils.relationshipVectorId
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
+import java.util.UUID
 
 /**
  * Core Kotlin implementation of PathRAG that handles ingestion and query flows.
  */
 class PathRAG(
-    private val workingDir: String = "./PathRAG_cache_" + LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd-HH-mm-ss")),
+    private val workingDir: String =
+        "./PathRAG_cache_" + LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd-HH-mm-ss")) + "_" + UUID.randomUUID(),
     private val kvStorage: String = "JsonKVStorage",
     private val vectorStorage: String = "NanoVectorDBStorage",
     private val graphStorage: String = "NetworkXStorage",
     private val chunkTokenSize: Int = 1200,
     private val chunkOverlapTokenSize: Int = 100,
     private val language: String = System.getenv("LANGUAGE") ?: "English",
-    private val keywordExamples: String =
-        (System.getenv("KEYWORDS_EXAMPLES") ?: "")
-            .ifBlank {
-                pathrag.prompt.Prompts.KEYWORDS_EXTRACTION_EXAMPLES
-                    .joinToString("\n")
-            },
+    private val keywordExamples: String = System.getenv("KEYWORDS_EXAMPLES").orEmpty(),
     private val similarityCheckPrompt: String = System.getenv("SIMILARITY_CHECK_PROMPT") ?: pathrag.prompt.Prompts.SIMILARITY_CHECK,
     private val embeddingCacheConfig: Map<String, Any?> =
         mapOf(
@@ -100,7 +110,7 @@ class PathRAG(
         }
     }
 
-    private val embeddingFunc = defaultEmbeddingFunc()
+    private val embeddingFunc = (extraConfig.additional["embedding_func"] as? EmbeddingFunc) ?: defaultEmbeddingFunc()
     private val llmModelFunc: suspend (String, String?, List<Map<String, String>>, Boolean, Boolean, Int?, Any?) -> String =
         when (llmProvider) {
             "ollama" -> { prompt, system, history, keyword, stream, maxTokens, hashingKv ->
@@ -148,9 +158,11 @@ class PathRAG(
         )
 
     private val llmResponseCache =
-        run {
+        if (globalConfig()["enable_llm_cache"] != false) {
             clearResponseCacheFile()
             ResponseCache(globalConfig())
+        } else {
+            null
         }
 
     private data class CustomKgEntity(
@@ -205,7 +217,7 @@ class PathRAG(
      */
     private fun createKvStorage(namespace: String): BaseKVStorage<Map<String, Any>> =
         when (kvStorage) {
-            "JsonKVStorage" -> JsonKVStorage(namespace, globalConfig(), embeddingFunc)
+            "JsonKVStorage" -> JsonKVStorage.documents(namespace, globalConfig())
             "Neo4jKVStorage" -> Neo4jKVStorage(namespace, globalConfig())
             "MongoKVStorage" -> MongoKVStorage(namespace, globalConfig())
             else -> error("Unknown kv storage: $kvStorage")
@@ -243,7 +255,39 @@ class PathRAG(
 
     private val fullDocs: BaseKVStorage<Map<String, Any>> = createKvStorage("full_docs")
     private val textChunks: BaseKVStorage<Map<String, Any>> = createKvStorage("text_chunks")
-    private var chunkEntityRelationGraph: BaseGraphStorage = createGraphStorage("chunk_entity_relation")
+    private val documentInsertMutex = Mutex()
+
+    // Keep the extracted payload until its graph, vectors and chunk registration are durable.
+    private val pendingExtractions =
+        FileSnapshot<Map<String, String>>(
+            globalConfig(),
+            "pending-extractions.json",
+            emptyMap(),
+            encode = { Json.encodeToString(it) },
+            decode = { Json.decodeFromString(it) },
+        )
+
+    @Serializable
+    private data class GraphRestoreState(
+        val pending: List<Int>? = null,
+    )
+
+    private val pendingGraphRestore =
+        FileSnapshot<GraphRestoreState>(
+            globalConfig(),
+            "pending-graph-restore.json",
+            GraphRestoreState(),
+            encode = { Json.encodeToString(it) },
+            decode = { raw ->
+                if (Json.parseToJsonElement(raw) is JsonArray) {
+                    // The old empty list represented both completion and a graph drop.
+                    GraphRestoreState(Json.decodeFromString<List<Int>>(raw).ifEmpty { null })
+                } else {
+                    Json.decodeFromString(raw)
+                }
+            },
+        )
+    private val chunkEntityRelationGraph: BaseGraphStorage = createGraphStorage("chunk_entity_relation")
     private val entitiesVdb: BaseVectorStorage = createVectorStorage("entities_vdb")
     private val relationshipsVdb: BaseVectorStorage = createVectorStorage("relationships_vdb")
     private val chunksVdb: BaseVectorStorage = createVectorStorage("chunks_vdb")
@@ -281,8 +325,26 @@ class PathRAG(
      * value is treated as empty input and no action is taken.
      * @throws IllegalStateException If embedding generation or any storage upsert fails during insertion.
      */
-    @Suppress("TooGenericExceptionCaught")
-    suspend fun ainsert(stringOrStrings: Any) {
+    suspend fun ainsert(stringOrStrings: Any) = insertDocuments(stringOrStrings)
+
+    internal suspend fun restoreGraphFromDocument(content: String) = insertDocuments(content, rebuildGraph = true)
+
+    internal suspend fun graphRestoreDocuments(documentIds: List<Int>): List<Int> {
+        val graphIsEmpty = chunkEntityRelationGraph.nodes().isEmpty()
+        pendingGraphRestore.update { pending ->
+            if (pending.pending == null && graphIsEmpty) GraphRestoreState(documentIds) else pending
+        }
+        return pendingGraphRestore.value.pending.orEmpty()
+    }
+
+    internal suspend fun markGraphRestoreComplete(documentId: Int) {
+        pendingGraphRestore.update { state -> state.copy(pending = state.pending?.minus(documentId)) }
+    }
+
+    private suspend fun insertDocuments(
+        stringOrStrings: Any,
+        rebuildGraph: Boolean = false,
+    ) = documentInsertMutex.withLock {
         val inputs =
             when (stringOrStrings) {
                 is String -> listOf(stringOrStrings)
@@ -291,44 +353,67 @@ class PathRAG(
             }
         if (inputs.isEmpty()) {
             logger.warn { "No documents provided for insertion." }
-            return
+            return@withLock
         }
-        val newDocs =
+        val candidateDocs =
             inputs.associate { text ->
                 val id = computeMdHashId(text.trim(), prefix = "doc-")
                 id to mapOf("content" to text.trim())
             }
+        val newDocIds = fullDocs.filterKeys(candidateDocs.keys.toList())
+        val newDocs = candidateDocs.filterKeys { it in newDocIds }
+        val docsToExtract = if (rebuildGraph) candidateDocs else newDocs
+        if (docsToExtract.isEmpty()) return@withLock
+
+        val config = globalConfig()
         val chunkMap = mutableMapOf<String, Map<String, Any>>()
-        newDocs.forEach { (docKey, doc) ->
-            val content = doc["content"] as String
-            val chunks =
-                chunkingByTokenSize(
-                    content,
-                    overlapTokenSize = chunkOverlapTokenSize,
-                    maxTokenSize = chunkTokenSize,
-                )
-            chunks.forEach { chunk ->
-                val content = (chunk["content"] as? String)?.trim().orEmpty()
-                val id = computeMdHashId(content, prefix = "chunk-")
-                chunkMap[id] = chunk + mapOf("content" to content, "full_doc_id" to docKey)
+        val chunkIdsByDocument =
+            docsToExtract.mapValues { (docKey, doc) ->
+                val content = doc["content"] as String
+                val chunks =
+                    chunkingByTokenSize(
+                        content,
+                        overlapTokenSize = chunkOverlapTokenSize,
+                        maxTokenSize = chunkTokenSize,
+                        tiktokenModel = config["tiktoken_model_name"]?.toString() ?: "gpt-4o-mini",
+                    )
+                chunks.map { chunk ->
+                    val content = (chunk["content"] as? String)?.trim().orEmpty()
+                    val id = computeMdHashId(content, prefix = "chunk-")
+                    chunkMap[id] = chunk + mapOf("content" to content, "full_doc_id" to docKey)
+                    id
+                }
             }
-        }
-        try {
-            chunksVdb.upsert(chunkMap)
-            chunkEntityRelationGraph =
-                extractEntities(
-                    chunkMap,
+        val newChunkIds = textChunks.filterKeys(chunkMap.keys.toList())
+        val chunksToExtract = if (rebuildGraph) chunkMap else chunkMap.filterKeys { it in newChunkIds }
+        val failedChunks =
+            if (chunksToExtract.isEmpty()) {
+                emptySet()
+            } else {
+                pendingExtractions.update { it }
+                extractAndIndexEntities(
+                    chunksToExtract,
                     chunkEntityRelationGraph,
                     entitiesVdb,
                     relationshipsVdb,
-                    globalConfig(),
-                )
-            fullDocs.upsert(newDocs)
-            textChunks.upsert(chunkMap)
-        } catch (e: IllegalStateException) {
-            logger.error(e) { "Failed to insert documents; embedding or storage update error occurred." }
-            throw e
+                    config,
+                    pendingExtractions.value,
+                ) { extracted ->
+                    pendingExtractions.update { it + extracted }
+                }
+            }
+        val completedNewChunks = chunksToExtract.filterKeys { it in newChunkIds && it !in failedChunks }
+        if (completedNewChunks.isNotEmpty()) {
+            chunksVdb.upsert(completedNewChunks)
+            textChunks.upsert(completedNewChunks)
         }
+        val completedExtractions = if (rebuildGraph && failedChunks.isNotEmpty()) emptySet() else chunkMap.keys - failedChunks
+        if (pendingExtractions.value.keys.any { it in completedExtractions }) {
+            pendingExtractions.update { it - completedExtractions }
+        }
+        val completedDocs = newDocs.filterKeys { docId -> chunkIdsByDocument.getValue(docId).none { it in failedChunks } }
+        if (completedDocs.isNotEmpty()) fullDocs.upsert(completedDocs)
+        check(failedChunks.isEmpty()) { "Entity extraction failed for chunks: ${failedChunks.joinToString()}" }
     }
 
     /**
@@ -364,53 +449,80 @@ class PathRAG(
      * @param customKg Payload containing lists of chunks, entity inputs, and relationship inputs to upsert.
      * @throws IllegalStateException if chunk upsertion fails due to an embedding or storage error.
      */
-    suspend fun ainsertCustomKg(customKg: CustomKgPayload) {
-        val chunks = customKg.chunks
-        val entities = customKg.entities.mapNotNull { it.toCustomEntity() }
-        val relationships = customKg.relationships.mapNotNull { it.toCustomRelationship() }
+    suspend fun ainsertCustomKg(customKg: CustomKgPayload) =
+        documentInsertMutex.withLock {
+            val chunks = customKg.chunks
+            val entities = customKg.entities.mapNotNull { it.toCustomEntity() }
+            val relationships = customKg.relationships.mapNotNull { it.toCustomRelationship() }
 
-        val chunkData =
-            chunks.associate { chunk ->
-                val content = chunk.content.trim()
-                val id = computeMdHashId(content, prefix = "chunk-")
-                id to mapOf("content" to content, "source_id" to chunk.sourceId.orEmpty())
-            }
-        if (chunkData.isNotEmpty()) {
-            try {
+            val chunkIdsBySource = mutableMapOf<String, String>()
+            val chunkData =
+                chunks.associate { chunk ->
+                    val content = chunk.content.trim()
+                    val id = computeMdHashId(content, prefix = "chunk-")
+                    chunk.sourceId?.takeIf { it.isNotBlank() }?.let { chunkIdsBySource[it] = id }
+                    id to mapOf("content" to content, "source_id" to chunk.sourceId.orEmpty())
+                }
+            if (chunkData.isNotEmpty()) {
                 chunksVdb.upsert(chunkData)
                 textChunks.upsert(chunkData)
-            } catch (e: IllegalStateException) {
-                logger.error(e) { "Failed to insert custom KG chunks; embedding or storage update error occurred." }
-                throw e
             }
-        }
 
-        entities.forEach { entity ->
-            val name = entity.entityName.trim('"').uppercase()
-            val nodeData =
-                mapOf(
-                    "entity_type" to entity.entityType.ifBlank { "UNKNOWN" },
-                    "description" to entity.description.ifBlank { "No description provided" },
-                    "source_id" to entity.sourceId.ifBlank { "UNKNOWN" },
-                )
-            runCatching { chunkEntityRelationGraph.upsertNode(name, nodeData) }
-                .onFailure { ex -> logger.error(ex) { "Failed to upsert node $name" } }
-        }
+            suspend fun resolveSource(source: String): String? =
+                chunkIdsBySource[source] ?: source.takeIf { it.isNotBlank() && textChunks.getById(it) != null }
 
-        relationships.forEach { rel ->
-            val src = rel.srcId.trim('"').uppercase()
-            val tgt = rel.tgtId.trim('"').uppercase()
-            val data =
-                mapOf(
-                    "weight" to rel.weight,
-                    "description" to rel.description,
-                    "keywords" to rel.keywords,
-                    "source_id" to rel.sourceId.ifBlank { "UNKNOWN" },
-                )
-            runCatching { chunkEntityRelationGraph.upsertEdge(src, tgt, data) }
-                .onFailure { ex -> logger.error(ex) { "Failed to upsert edge $src -> $tgt" } }
+            suspend fun resolveSources(source: String): String =
+                resolveSource(source)
+                    ?: source
+                        .split(Prompts.GRAPH_FIELD_SEP, ",")
+                        .mapNotNull { resolveSource(it.trim()) }
+                        .distinct()
+                        .joinToString(Prompts.GRAPH_FIELD_SEP)
+                        .ifBlank { "UNKNOWN" }
+
+            val entityVectors = mutableMapOf<String, Map<String, Any?>>()
+            for (entity in entities) {
+                val name = entity.entityName
+                val description = entity.description.ifBlank { "No description provided" }
+                val sourceId = resolveSources(entity.sourceId)
+                val nodeData =
+                    mapOf(
+                        "entity_type" to entity.entityType.ifBlank { "UNKNOWN" },
+                        "description" to description,
+                        "source_id" to sourceId,
+                    )
+                chunkEntityRelationGraph.upsertNode(name, nodeData)
+                entityVectors[computeMdHashId(name, prefix = "ent-")] =
+                    mapOf("content" to (name + description), "entity_name" to name, "source_id" to sourceId)
+            }
+
+            val relationshipVectors = mutableMapOf<String, Map<String, Any?>>()
+            for (rel in relationships) {
+                val src = rel.srcId
+                val tgt = rel.tgtId
+                val sourceId = resolveSources(rel.sourceId)
+                for (endpoint in listOf(src, tgt).distinct()) {
+                    if (!chunkEntityRelationGraph.hasNode(endpoint)) {
+                        chunkEntityRelationGraph.upsertNode(
+                            endpoint,
+                            mapOf("source_id" to sourceId, "description" to "UNKNOWN", "entity_type" to "UNKNOWN"),
+                        )
+                    }
+                }
+                val data =
+                    mapOf(
+                        "weight" to rel.weight,
+                        "description" to rel.description,
+                        "keywords" to rel.keywords,
+                        "source_id" to sourceId,
+                    )
+                chunkEntityRelationGraph.upsertEdge(src, tgt, data)
+                relationshipVectors[relationshipVectorId(src, tgt)] =
+                    data + mapOf("src_id" to src, "tgt_id" to tgt, "content" to (rel.keywords + src + tgt + rel.description))
+            }
+            if (entityVectors.isNotEmpty()) entitiesVdb.upsert(entityVectors)
+            if (relationshipVectors.isNotEmpty()) relationshipsVdb.upsert(relationshipVectors)
         }
-    }
 
     /**
      * Convert this input into a CustomKgEntity when the input has a non-blank name.
@@ -421,7 +533,7 @@ class PathRAG(
      * @return `CustomKgEntity` built from this input, or `null` if the trimmed `entityName` is blank.
      */
     private fun CustomKgEntityInput.toCustomEntity(): CustomKgEntity? {
-        val name = entityName.trim().takeIf { it.isNotBlank() } ?: return null
+        val name = normalizeGraphId(entityName).takeIf { it.isNotBlank() } ?: return null
         return CustomKgEntity(name, entityType, description, sourceId)
     }
 
@@ -433,8 +545,8 @@ class PathRAG(
      * @return A `CustomKgRelationship` built from this input if valid, `null` if either source or target ID is missing or blank.
      */
     private fun CustomKgRelationshipInput.toCustomRelationship(): CustomKgRelationship? {
-        val src = srcId.trim().takeIf { it.isNotBlank() } ?: return null
-        val tgt = tgtId.trim().takeIf { it.isNotBlank() } ?: return null
+        val src = normalizeGraphId(srcId).takeIf { it.isNotBlank() } ?: return null
+        val tgt = normalizeGraphId(tgtId).takeIf { it.isNotBlank() } ?: return null
         return CustomKgRelationship(src, tgt, description, keywords, weight, sourceId)
     }
 
@@ -557,23 +669,35 @@ class PathRAG(
      * Drop all namespaces and clear stored data for this PathRAG instance.
      */
     suspend fun aclear() {
-        fullDocs.drop()
-        textChunks.drop()
-        chunkEntityRelationGraph.drop()
-        entitiesVdb.drop()
-        relationshipsVdb.drop()
-        chunksVdb.drop()
+        dropCorpus {
+            fullDocs.drop()
+            textChunks.drop()
+            chunkEntityRelationGraph.drop()
+            entitiesVdb.drop()
+            relationshipsVdb.drop()
+            chunksVdb.drop()
+            pendingExtractions.update { emptyMap() }
+            pendingGraphRestore.update { GraphRestoreState() }
+        }
     }
+
+    private suspend fun resolveGraphId(id: String): String = if (chunkEntityRelationGraph.hasNode(id)) id else normalizeGraphId(id)
+
+    private suspend fun resolveGraphEndpoints(
+        srcId: String,
+        tgtId: String,
+    ): Pair<String, String> =
+        if (chunkEntityRelationGraph.hasEdge(srcId, tgtId)) srcId to tgtId else resolveGraphId(srcId) to resolveGraphId(tgtId)
 
     /**
      * Remove the named entity and all its relationships from the graph and associated vector stores.
      *
-     * The provided `entityName` is normalized by trimming surrounding double quotes and uppercasing before deletion.
+     * Uses an exact stored ID when present, with normalized lookup for names.
      *
-     * @param entityName The entity identifier to delete (quotes will be trimmed; comparison is case-insensitive).
+     * @param entityName The entity identifier or name to delete.
      */
     suspend fun adeleteByEntity(entityName: String) {
-        val key = entityName.trim('"').uppercase()
+        val key = resolveGraphId(entityName)
         entitiesVdb.deleteEntity(key)
         relationshipsVdb.deleteRelation(key)
         chunkEntityRelationGraph.deleteNode(key)
@@ -597,9 +721,7 @@ class PathRAG(
     /**
      * Remove the relationship edge between two entities identified by source and target IDs.
      *
-     * Source and target identifiers are normalized by trimming surrounding double quotes and converting to uppercase;
-     * the relationship is removed from the relationships vector store and from the chunk-entity graph, and an informational
-     * message is logged.
+     * The relationship is removed from the relationship vector store and graph using stored IDs where available.
      *
      * @param srcId The source entity identifier (may include surrounding quotes).
      * @param tgtId The target entity identifier (may include surrounding quotes).
@@ -608,8 +730,7 @@ class PathRAG(
         srcId: String,
         tgtId: String,
     ) {
-        val srcKey = srcId.trim('"').uppercase()
-        val tgtKey = tgtId.trim('"').uppercase()
+        val (srcKey, tgtKey) = resolveGraphEndpoints(srcId, tgtId)
         relationshipsVdb.deleteRelationBetween(srcKey, tgtKey)
         chunkEntityRelationGraph.deleteEdge(srcKey, tgtKey)
         logger.info { "Edge '$srcKey' -> '$tgtKey' deleted." }
@@ -667,10 +788,13 @@ class PathRAG(
      * informational message on completion.
      */
     suspend fun adropGraph() {
-        chunkEntityRelationGraph.drop()
-        entitiesVdb.drop()
-        relationshipsVdb.drop()
-        logger.info { "Graph and associated entity/relationship vectors dropped." }
+        dropCorpus {
+            chunkEntityRelationGraph.drop()
+            entitiesVdb.drop()
+            relationshipsVdb.drop()
+            pendingGraphRestore.update { GraphRestoreState() }
+            logger.info { "Graph and associated entity/relationship vectors dropped." }
+        }
     }
 
     /**
@@ -687,13 +811,38 @@ class PathRAG(
      * to drop the remaining stores.
      */
     suspend fun adropAll() {
-        runCatching { textChunks.drop() }.onFailure { ex -> logger.warn(ex) { "Failed to drop textChunks KV" } }
-        runCatching { fullDocs.drop() }.onFailure { ex -> logger.warn(ex) { "Failed to drop fullDocs KV" } }
-        runCatching { chunkEntityRelationGraph.drop() }.onFailure { ex -> logger.warn(ex) { "Failed to drop graph storage" } }
-        runCatching { entitiesVdb.drop() }.onFailure { ex -> logger.warn(ex) { "Failed to drop entities vector storage" } }
-        runCatching { relationshipsVdb.drop() }.onFailure { ex -> logger.warn(ex) { "Failed to drop relationships vector storage" } }
-        runCatching { chunksVdb.drop() }.onFailure { ex -> logger.warn(ex) { "Failed to drop chunks vector storage" } }
-        logger.info { "All PathRAG storages dropped." }
+        dropCorpus {
+            runCatching { textChunks.drop() }.onFailure { ex -> logger.warn(ex) { "Failed to drop textChunks KV" } }
+            runCatching { fullDocs.drop() }.onFailure { ex -> logger.warn(ex) { "Failed to drop fullDocs KV" } }
+            runCatching { chunkEntityRelationGraph.drop() }.onFailure { ex -> logger.warn(ex) { "Failed to drop graph storage" } }
+            runCatching { entitiesVdb.drop() }.onFailure { ex -> logger.warn(ex) { "Failed to drop entities vector storage" } }
+            runCatching { relationshipsVdb.drop() }.onFailure { ex ->
+                logger.warn(ex) { "Failed to drop relationships vector storage" }
+            }
+            runCatching { chunksVdb.drop() }.onFailure { ex -> logger.warn(ex) { "Failed to drop chunks vector storage" } }
+            runCatching { pendingExtractions.update { emptyMap() } }.onFailure { ex ->
+                logger.warn(ex) { "Failed to clear pending extraction" }
+            }
+            runCatching { pendingGraphRestore.update { GraphRestoreState() } }.onFailure { ex ->
+                logger.warn(ex) { "Failed to clear pending graph restore" }
+            }
+            logger.info { "All PathRAG storages dropped." }
+        }
+    }
+
+    private suspend fun dropCorpus(drop: suspend () -> Unit) {
+        documentInsertMutex.withLock {
+            val before = runCatching { llmResponseCache?.clear() }.exceptionOrNull()
+            if (before is CancellationException) throw before
+            val dropFailure = runCatching { drop() }.exceptionOrNull()
+            // A query may have started while the storage namespaces were being dropped.
+            val after = withContext(NonCancellable) { runCatching { llmResponseCache?.clear() }.exceptionOrNull() }
+            val failure = dropFailure ?: before ?: after
+            if (failure != null) {
+                listOfNotNull(before, after).filter { it !== failure }.forEach(failure::addSuppressed)
+                throw failure
+            }
+        }
     }
 
     /**
@@ -725,7 +874,7 @@ class PathRAG(
         entityType: String = "UNKNOWN",
         sourceId: String? = null,
     ) {
-        val key = entityName.trim('"').uppercase()
+        val key = resolveGraphId(entityName)
         val nodeData =
             mapOf(
                 "entity_type" to entityType,
@@ -766,7 +915,7 @@ class PathRAG(
     /**
      * Upserts an edge between two entities in the graph and creates or updates its corresponding relationship vector.
      *
-     * The entity identifiers are normalized (trimmed of quoting and uppercased) before upsertion. The graph edge is
+     * Existing entity identifiers are preserved and new names are normalized. The graph edge is
      * stored with metadata including `weight`, `description`, `keywords`, and `source_id`. A relationship vector entry
      * is created/updated with `src_id`, `tgt_id`, concatenated `content` (description + keywords), `keywords`,
      * `description`, and `source_id`.
@@ -788,8 +937,7 @@ class PathRAG(
         weight: Double = 1.0,
         sourceId: String? = null,
     ) {
-        val srcKey = srcId.trim('"').uppercase()
-        val tgtKey = tgtId.trim('"').uppercase()
+        val (srcKey, tgtKey) = resolveGraphEndpoints(srcId, tgtId)
         val data =
             mapOf(
                 "weight" to weight,
@@ -799,7 +947,7 @@ class PathRAG(
             )
         runCatching { chunkEntityRelationGraph.upsertEdge(srcKey, tgtKey, data) }
             .onFailure { ex -> logger.error(ex) { "Failed to upsert edge $srcKey -> $tgtKey" } }
-        val relId = computeMdHashId(srcKey + tgtKey, prefix = "rel-")
+        val relId = relationshipVectorId(srcKey, tgtKey)
         runCatching {
             relationshipsVdb.upsert(
                 mapOf(
