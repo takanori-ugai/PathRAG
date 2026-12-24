@@ -103,30 +103,34 @@ class PathRAG(
     private val embeddingFunc = defaultEmbeddingFunc()
     private val llmModelFunc: suspend (String, String?, List<Map<String, String>>, Boolean, Boolean, Int?, Any?) -> String =
         when (llmProvider) {
-            "ollama" -> { prompt, system, history, keyword, stream, maxTokens, hashingKv ->
-                ollamaComplete(
-                    llmModelName,
-                    prompt,
-                    systemPrompt = system,
-                    historyMessages = history,
-                    keywordExtraction = keyword,
-                    stream = stream,
-                    maxTokens = maxTokens,
-                    hashingKv = hashingKv,
-                )
+            "ollama" -> {
+                { prompt, system, history, keyword, stream, maxTokens, hashingKv ->
+                    ollamaComplete(
+                        llmModelName,
+                        prompt,
+                        systemPrompt = system,
+                        historyMessages = history,
+                        keywordExtraction = keyword,
+                        stream = stream,
+                        maxTokens = maxTokens,
+                        hashingKv = hashingKv,
+                    )
+                }
             }
 
-            else -> { prompt, system, history, keyword, stream, maxTokens, hashingKv ->
-                openAiComplete(
-                    llmModelName,
-                    prompt,
-                    systemPrompt = system,
-                    historyMessages = history,
-                    keywordExtraction = keyword,
-                    stream = stream,
-                    maxTokens = maxTokens,
-                    hashingKv = hashingKv,
-                )
+            else -> {
+                { prompt, system, history, keyword, stream, maxTokens, hashingKv ->
+                    openAiComplete(
+                        llmModelName,
+                        prompt,
+                        systemPrompt = system,
+                        historyMessages = history,
+                        keywordExtraction = keyword,
+                        stream = stream,
+                        maxTokens = maxTokens,
+                        hashingKv = hashingKv,
+                    )
+                }
             }
         }
 
